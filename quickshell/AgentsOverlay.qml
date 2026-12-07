@@ -11,7 +11,8 @@ Scope {
     property bool open: false
     property bool showIdle: false
     property bool pendingRefresh: false
-    property string activeFilter: "all" // "all" | "waiting" | "working" | "done"
+    property string activeFilter: "all" // "all" | "waiting" | "working" | "done" | "idle"
+    property string searchQuery: ""
     property int selectedIndex: 0
 
     property int waitingCount: 0
@@ -29,20 +30,26 @@ Scope {
     ListModel { id: visibleModel }
     ListModel { id: idleModel }
     property var allActiveItems: ([])
+    property var allIdleItems: ([])
 
     function toggle() {
         if (open) {
-            open = false
+            close()
         } else {
             activeFilter = "all"
+            searchQuery = ""
+            if (searchInput) searchInput.text = ""
             selectedIndex = 0
             refreshNow()
             open = true
+            navFocusTimer.restart()
         }
     }
 
     function close() {
         open = false
+        searchQuery = ""
+        if (searchInput) searchInput.text = ""
     }
 
     function refreshNow() {
@@ -60,7 +67,7 @@ Scope {
         actionProc.command = ["python3", helperPath, "focus", agentId]
         actionProc.running = false
         actionProc.running = true
-        open = false
+        close()
         refreshSoon.restart()
     }
 
@@ -86,7 +93,11 @@ Scope {
     }
 
     function cycleFilter() {
-        const order = ["all", "waiting", "working", "done"]
+        const order = ["all"]
+        if (waitingCount + errorCount > 0) order.push("waiting")
+        if (workingCount > 0) order.push("working")
+        if (doneCount > 0) order.push("done")
+        if (idleCount > 0) order.push("idle")
         const idx = order.indexOf(activeFilter)
         setFilter(order[(idx + 1) % order.length])
     }
@@ -95,6 +106,19 @@ Scope {
         const n = visibleModel.count
         if (n <= 0) return
         selectedIndex = (selectedIndex + delta + n) % n
+        ensureSelectedVisible()
+    }
+
+    function ensureSelectedVisible() {
+        const rowH = 50
+        const yTop = selectedIndex * rowH
+        const yBot = yTop + rowH + 24
+        if (yTop < listFlick.contentY) {
+            listFlick.contentY = Math.max(0, yTop - 8)
+        } else if (yBot > listFlick.contentY + listFlick.height) {
+            const maxY = Math.max(0, listFlick.contentHeight - listFlick.height)
+            listFlick.contentY = Math.min(maxY, yBot - listFlick.height + 16)
+        }
     }
 
     function jumpToSlot(slotOneBased) {
@@ -160,17 +184,55 @@ Scope {
         return (k || "Agent")
     }
 
+    function matchesSearch(item, tokens) {
+        if (!tokens || tokens.length === 0) return true
+        const hay = (
+            (item.title || "") + " " +
+            (item.project || "") + " " +
+            (item.detail || "") + " " +
+            (item.kind || "") + " " +
+            kindLabel(item.kind) + " " +
+            (item.status || "") + " " +
+            (item.workspace > 0 ? ("ws" + item.workspace + " ws " + item.workspace) : "")
+        ).toLowerCase()
+        for (let i = 0; i < tokens.length; i++) {
+            if (hay.indexOf(tokens[i]) === -1) return false
+        }
+        return true
+    }
+
     function rebuildVisible() {
         visibleModel.clear()
+        const q = (searchQuery || "").trim().toLowerCase()
+        const isSearching = q.length > 0
+        const tokens = isSearching ? q.split(/\s+/).filter(function(t) { return t.length > 0 }) : []
+
+        // When searching, search across ALL sessions (active + idle) so idle sessions surface immediately!
+        // When on the "idle" tab, list idle sessions directly in the main list with 1-9 jump support.
+        let sourceList = []
+        if (isSearching) {
+            sourceList = allActiveItems.concat(allIdleItems)
+        } else if (activeFilter === "idle") {
+            sourceList = allIdleItems
+        } else {
+            sourceList = allActiveItems
+        }
+
         let prevSec = ""
         let slot = 0
-        for (let i = 0; i < allActiveItems.length; i++) {
-            const a = allActiveItems[i]
-            if (activeFilter === "waiting" && a.status !== "waiting" && a.status !== "error") continue
-            if (activeFilter === "working" && a.status !== "working") continue
-            if (activeFilter === "done" && a.status !== "done") continue
+        for (let i = 0; i < sourceList.length; i++) {
+            const a = sourceList[i]
+            if (!isSearching) {
+                if (activeFilter === "waiting" && a.status !== "waiting" && a.status !== "error") continue
+                if (activeFilter === "working" && a.status !== "working") continue
+                if (activeFilter === "done" && a.status !== "done") continue
+                if (activeFilter === "idle" && a.status !== "idle") continue
+            } else {
+                if (!matchesSearch(a, tokens)) continue
+            }
+
             const sec = sectionKey(a.status)
-            const showHeader = (activeFilter === "all" && sec !== prevSec)
+            const showHeader = ((activeFilter === "all" || isSearching) && sec !== prevSec)
             prevSec = sec
             slot += 1
             visibleModel.append({
@@ -206,6 +268,7 @@ Scope {
             totalCount = c.total || 0
 
             const activeArr = []
+            const idleArr = []
             idleModel.clear()
 
             const arr = d.agents || []
@@ -223,6 +286,7 @@ Scope {
                     age: a.age || ""
                 }
                 if (item.status === "idle") {
+                    idleArr.push(item)
                     idleModel.append(item)
                 } else {
                     activeArr.push(item)
@@ -230,6 +294,7 @@ Scope {
             }
 
             allActiveItems = activeArr
+            allIdleItems = idleArr
             rebuildVisible()
 
             const nudges = d.nudges || []
@@ -292,6 +357,12 @@ Scope {
         onTriggered: agentsScope.refreshNow()
     }
 
+    Timer {
+        id: navFocusTimer
+        interval: 30
+        onTriggered: rootNav.forceActiveFocus()
+    }
+
     PanelWindow {
         id: agentsWindow
 
@@ -308,17 +379,27 @@ Scope {
         }
 
         implicitWidth: 472
-        implicitHeight: Math.min(600, Math.max(170, panelCard.height))
+        implicitHeight: Math.min(620, Math.max(180, panelCard.height))
         color: "transparent"
         visible: agentsScope.open || panelCard.opacity > 0.01
 
         Item {
+            id: rootNav
             anchors.fill: parent
             focus: agentsScope.open
 
             Keys.onPressed: function(ev) {
-                if (ev.key === Qt.Key_Escape) {
-                    agentsScope.close()
+                if (ev.key === Qt.Key_Slash || ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_F)) {
+                    searchInput.forceActiveFocus()
+                    ev.accepted = true
+                } else if (ev.key === Qt.Key_Escape) {
+                    if (agentsScope.searchQuery.length > 0) {
+                        agentsScope.searchQuery = ""
+                        searchInput.text = ""
+                        agentsScope.rebuildVisible()
+                    } else {
+                        agentsScope.close()
+                    }
                     ev.accepted = true
                 } else if (ev.key === Qt.Key_Down || ev.key === Qt.Key_J) {
                     agentsScope.moveSelection(1)
@@ -344,7 +425,7 @@ Scope {
             Rectangle {
                 id: panelCard
                 width: 472
-                height: Math.min(600, mainCol.implicitHeight + 28)
+                height: Math.min(620, mainCol.implicitHeight + 28)
                 radius: 15
                 color: "#f71d212c"
                 border.width: 1
@@ -378,7 +459,7 @@ Scope {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.margins: 14
-                    spacing: 10
+                    spacing: 9
 
                     // ── Header ───────────────────────────────────────────────
                     RowLayout {
@@ -417,7 +498,7 @@ Scope {
 
                         Item { Layout.fillWidth: true }
 
-                        // Quiet "Clear ready" button
+                        // Quiet "Clear" button
                         Rectangle {
                             visible: (agentsScope.waitingCount + agentsScope.errorCount + agentsScope.doneCount) > 0
                             radius: 6
@@ -464,8 +545,141 @@ Scope {
                         }
                     }
 
-                    // ── Segmented filter tabs ────────────────────────────────
+                    // ── Compact search bar (press / or click to search active + idle) ──
+                    Rectangle {
+                        id: searchBox
+                        Layout.fillWidth: true
+                        implicitHeight: 32
+                        radius: 8
+                        color: searchInput.activeFocus ? "#262c3d" : "#222736"
+                        border.width: 1
+                        border.color: searchInput.activeFocus
+                            ? Theme.withAlpha(Theme.primary, 0.55)
+                            : "#32394e"
+
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            z: -1
+                            cursorShape: Qt.IBeamCursor
+                            onClicked: searchInput.forceActiveFocus()
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 8
+
+                            Text {
+                                text: "󰍉"
+                                font.family: Theme.fontMono
+                                font.pixelSize: 12
+                                color: searchInput.activeFocus ? "#ffffff" : "#7e8aa3"
+                            }
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: searchInput.text.length === 0
+                                    text: "Search active & idle sessions..."
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 12
+                                    color: "#76829b"
+                                }
+
+                                TextInput {
+                                    id: searchInput
+                                    anchors.fill: parent
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 12
+                                    color: "#ffffff"
+                                    selectionColor: Theme.withAlpha(Theme.primary, 0.35)
+                                    clip: true
+
+                                    onTextChanged: {
+                                        agentsScope.searchQuery = text
+                                        agentsScope.selectedIndex = 0
+                                        agentsScope.rebuildVisible()
+                                    }
+
+                                    Keys.onPressed: function(ev) {
+                                        if (ev.key === Qt.Key_Escape) {
+                                            if (text.length > 0) {
+                                                text = ""
+                                                rootNav.forceActiveFocus()
+                                            } else {
+                                                agentsScope.close()
+                                            }
+                                            ev.accepted = true
+                                        } else if (ev.key === Qt.Key_Down) {
+                                            agentsScope.moveSelection(1)
+                                            ev.accepted = true
+                                        } else if (ev.key === Qt.Key_Up) {
+                                            agentsScope.moveSelection(-1)
+                                            ev.accepted = true
+                                        } else if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) {
+                                            agentsScope.jumpSelected()
+                                            ev.accepted = true
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Clear query button when typing
+                            Rectangle {
+                                visible: searchInput.text.length > 0
+                                radius: 4
+                                color: clearSearchMouse.containsMouse ? "#384159" : "transparent"
+                                implicitWidth: 18
+                                implicitHeight: 18
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "×"
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 13
+                                    color: clearSearchMouse.containsMouse ? "#ffffff" : "#9aa7c0"
+                                }
+                                MouseArea {
+                                    id: clearSearchMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        searchInput.text = ""
+                                        rootNav.forceActiveFocus()
+                                    }
+                                }
+                            }
+
+                            // Subtle "/" shortcut keycap when idle
+                            Rectangle {
+                                visible: searchInput.text.length === 0 && !searchInput.activeFocus
+                                radius: 4
+                                color: "#2b3142"
+                                border.width: 1
+                                border.color: "#3b435a"
+                                implicitWidth: 18
+                                implicitHeight: 18
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "/"
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 10
+                                    color: "#9aa7c0"
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Segmented filter tabs (hidden while typing search query) ──
                     RowLayout {
+                        visible: agentsScope.searchQuery.trim().length === 0
                         Layout.fillWidth: true
                         spacing: 4
 
@@ -474,7 +688,8 @@ Scope {
                                 { key: "all", label: "All", count: agentsScope.waitingCount + agentsScope.errorCount + agentsScope.workingCount + agentsScope.doneCount, accent: "#ffffff" },
                                 { key: "waiting", label: "Needs you", count: agentsScope.waitingCount + agentsScope.errorCount, accent: "#fbbf24" },
                                 { key: "working", label: "Running", count: agentsScope.workingCount, accent: "#60a5fa" },
-                                { key: "done", label: "Ready", count: agentsScope.doneCount, accent: "#6ee7b7" }
+                                { key: "done", label: "Ready", count: agentsScope.doneCount, accent: "#6ee7b7" },
+                                { key: "idle", label: "Idle", count: agentsScope.idleCount, accent: "#b4bfd4" }
                             ]
 
                             delegate: Rectangle {
@@ -483,7 +698,7 @@ Scope {
                                 visible: modelData.key === "all" || modelData.count > 0
                                 radius: 7
                                 implicitHeight: 26
-                                implicitWidth: tabRow.implicitWidth + 16
+                                implicitWidth: tabRow.implicitWidth + 14
                                 color: isActive
                                     ? "#2d3448"
                                     : (tabMouse.containsMouse ? "#252b3b" : "transparent")
@@ -536,7 +751,7 @@ Scope {
                     // ── Scrollable list with bottom fade ─────────────────────
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.min(410, listCol.implicitHeight + 12)
+                        Layout.preferredHeight: Math.min(390, listCol.implicitHeight + 12)
                         clip: true
 
                         Flickable {
@@ -561,7 +776,9 @@ Scope {
                                         spacing: 3
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
-                                            text: agentsScope.activeFilter === "all" ? "All agents quiet" : "Nothing in this view"
+                                            text: agentsScope.searchQuery.trim().length > 0
+                                                ? ("No sessions matching \"" + agentsScope.searchQuery.trim() + "\"")
+                                                : (agentsScope.activeFilter === "all" ? "All agents quiet" : "Nothing in this view")
                                             font.family: Theme.fontSans
                                             font.pixelSize: 13
                                             font.weight: Font.Medium
@@ -569,9 +786,11 @@ Scope {
                                         }
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
-                                            text: agentsScope.idleCount > 0
-                                                ? (agentsScope.idleCount + " idle sessions tucked below")
-                                                : "Claude, OMP, and T3 threads appear here automatically"
+                                            text: agentsScope.searchQuery.trim().length > 0
+                                                ? "Try searching by project name, tool (claude, omp, t3), or ws number"
+                                                : (agentsScope.idleCount > 0
+                                                    ? ("Press / to search " + agentsScope.idleCount + " idle sessions")
+                                                    : "Claude, OMP, and T3 threads appear here automatically")
                                             font.family: Theme.fontSans
                                             font.pixelSize: 11
                                             color: "#9aa7c0"
@@ -609,6 +828,7 @@ Scope {
                                             property bool hovered: rowMouse.containsMouse || ackBtnMouse.containsMouse
                                             property color dCol: agentsScope.dotColor(model.status)
                                             property bool isLive: model.status === "waiting" || model.status === "working"
+                                            property bool isIdleRow: model.status === "idle"
 
                                             color: (hovered || isSelected) ? "#2b3244" : "transparent"
                                             border.width: 1
@@ -673,8 +893,8 @@ Scope {
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontSans
                                                         font.pixelSize: 13
-                                                        font.weight: Font.Medium
-                                                        color: "#ffffff"
+                                                        font.weight: rowCard.isIdleRow ? Font.Normal : Font.Medium
+                                                        color: (rowCard.isIdleRow && !rowCard.hovered && !rowCard.isSelected) ? "#d8e0ef" : "#ffffff"
                                                     }
 
                                                     Text {
@@ -773,9 +993,9 @@ Scope {
                                     }
                                 }
 
-                                // Collapsible Idle section (only in "all" view)
+                                // Collapsible Idle section (only in "all" view when not searching)
                                 Rectangle {
-                                    visible: agentsScope.activeFilter === "all" && idleModel.count > 0
+                                    visible: agentsScope.searchQuery.trim().length === 0 && agentsScope.activeFilter === "all" && idleModel.count > 0
                                     Layout.fillWidth: true
                                     Layout.topMargin: 8
                                     implicitHeight: 28
@@ -795,6 +1015,12 @@ Scope {
                                             color: "#8f9cb6"
                                         }
                                         Item { Layout.fillWidth: true }
+                                        Text {
+                                            text: "/ to search"
+                                            font.family: Theme.fontMono
+                                            font.pixelSize: 9
+                                            color: "#6d7890"
+                                        }
                                     }
                                     MouseArea {
                                         id: idleToggleMouse
@@ -806,7 +1032,7 @@ Scope {
                                 }
 
                                 Repeater {
-                                    model: (agentsScope.activeFilter === "all" && agentsScope.showIdle) ? idleModel : null
+                                    model: (agentsScope.searchQuery.trim().length === 0 && agentsScope.activeFilter === "all" && agentsScope.showIdle) ? idleModel : null
                                     delegate: Rectangle {
                                         id: idleRow
                                         Layout.fillWidth: true
@@ -892,7 +1118,7 @@ Scope {
                         Layout.leftMargin: 4
                         Layout.rightMargin: 4
                         Text {
-                            text: "1-9 jump · ↑↓/Enter · Tab filter · Esc"
+                            text: "/ search · 1-9 jump · ↑↓/Enter · Tab filter · Esc"
                             font.family: Theme.fontMono
                             font.pixelSize: 10
                             color: "#8f9cb6"

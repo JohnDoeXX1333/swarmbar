@@ -137,8 +137,9 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 # Fresh unacked thread must NOT be shadowed by 5 acked threads
                 self.assertIn("t3:t-fresh", by_id)
                 self.assertEqual(by_id["t3:t-fresh"]["status"], "done")
-                # 2-hour-old thread must not appear
-                self.assertNotIn("t3:t-old", by_id)
+                # 2-hour-old thread must be classified as idle (searchable, never 'done')
+                self.assertIn("t3:t-old", by_id)
+                self.assertEqual(by_id["t3:t-old"]["status"], "idle")
 
     def test_persistent_ack_survives_state_reset(self) -> None:
         with tempfile.TemporaryDirectory() as td:

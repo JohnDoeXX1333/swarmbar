@@ -83,12 +83,13 @@ Reload Quickshell, Waybar (`pkill -SIGUSR2 waybar`), and Hyprland (`hyprctl relo
 | Key | Action |
 |---|---|
 | `Super + B` | Toggle Swarmbar drawer |
-| `1` – `9` | Instant jump to slot 1–9 |
+| `/` or `Ctrl + F` | Search across all active & idle sessions (title, project, tool, `ws N`) |
+| `1`-`9` | Instant jump to slot 1 to 9 |
 | `↑` / `↓` or `j` / `k` | Move selection |
 | `Enter` | Jump to selected agent |
-| `Tab` | Cycle filter (`All` → `Needs you` → `Running` → `Ready`) |
+| `Tab` | Cycle filter (`All` → `Needs you` → `Running` → `Ready` → `Idle`) |
 | `c` | Acknowledge / clear selected waiting or finished row |
-| `Esc` | Close drawer |
+| `Esc` | Clear search query, or close drawer |
 
 ---
 

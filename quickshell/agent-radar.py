@@ -506,7 +506,7 @@ def collect_t3_agents(
                   )
                 )
               UNION
-              -- Plus the 20 most recently updated top-level threads
+              -- Plus the 40 most recently updated top-level threads (for recent done + idle search)
               SELECT thread_id FROM (
                 SELECT t.thread_id
                 FROM orchestration_v2_projection_threads t
@@ -514,7 +514,7 @@ def collect_t3_agents(
                   AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
                        OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
                 ORDER BY t.updated_at DESC
-                LIMIT 20
+                LIMIT 40
               )
             )
             SELECT
@@ -555,6 +555,7 @@ def collect_t3_agents(
 
     done_window = COLD_START_DONE_WINDOW_SEC if is_cold_start else DONE_RECENT_WINDOW_SEC
     unacked_done_count = 0
+    idle_t3_count = 0
 
     for r in rows:
         aid = f"t3:{r['thread_id']}"
@@ -598,13 +599,26 @@ def collect_t3_agents(
             already_acked = acked_map.get(aid, 0.0) >= completed_ts
             if not already_acked:
                 if unacked_done_count >= 5:
-                    continue
-                unacked_done_count += 1
-            status = "done"
-            detail = proj
-            ref_ts = completed_ts
+                    status = "idle"
+                    detail = proj
+                    ref_ts = completed_ts
+                else:
+                    unacked_done_count += 1
+                    status = "done"
+                    detail = proj
+                    ref_ts = completed_ts
+            else:
+                status = "done"
+                detail = proj
+                ref_ts = completed_ts
         else:
-            continue
+            # Keep recent completed/idle T3 threads in idle so Swarmbar search can jump to them
+            if idle_t3_count >= 30:
+                continue
+            idle_t3_count += 1
+            status = "idle"
+            detail = proj
+            ref_ts = completed_ts or updated_ts
 
         agents.append(
             {
