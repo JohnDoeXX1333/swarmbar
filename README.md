@@ -134,6 +134,14 @@ DND / pause state is controlled via `qs ipc call notif setPaused true|false`.
 
 ---
 
+## Support
+
+If Swarmbar saves you from losing track of agents, you can support the project here:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-ffdd00?style=flat&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/codern1333)
+
+---
+
 ## License
 
 [MIT](LICENSE)
