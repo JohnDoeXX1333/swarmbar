@@ -10,6 +10,7 @@ Scope {
 
     property bool open: false
     property bool showIdle: false
+    property bool pendingRefresh: false
     property string activeFilter: "all" // "all" | "waiting" | "working" | "done"
     property int selectedIndex: 0
 
@@ -45,7 +46,12 @@ Scope {
     }
 
     function refreshNow() {
-        if (pollProc.running) return
+        if (pollProc.running) {
+            pendingRefresh = true
+            return
+        }
+        pendingRefresh = false
+        pollWatchdog.restart()
         pollProc.running = true
     }
 
@@ -247,7 +253,25 @@ Scope {
         id: pollProc
         command: ["python3", helperPath, "snapshot"]
         stdout: StdioCollector {
-            onStreamFinished: agentsScope.applySnapshot(this.text)
+            onStreamFinished: {
+                pollWatchdog.stop()
+                agentsScope.applySnapshot(this.text)
+                if (agentsScope.pendingRefresh) {
+                    agentsScope.pendingRefresh = false
+                    refreshSoon.restart()
+                }
+            }
+        }
+    }
+
+    Timer {
+        id: pollWatchdog
+        interval: 6000
+        onTriggered: {
+            if (pollProc.running) {
+                pollProc.running = false
+                agentsScope.pendingRefresh = false
+            }
         }
     }
 

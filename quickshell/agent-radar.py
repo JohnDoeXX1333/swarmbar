@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Agent Radar — unified multi-agent tracker, click-to-jump router & ADHD nudge engine
+Swarmbar (agent-radar): unified multi-agent tracker, click-to-jump router, and ADHD nudge engine
 for Hyprland + Waybar + Quickshell.
 Tracks: T3 Code, Claude Code, OMP, Agy/Agy2, Codex, Pi, OpenCode, Herdr across all workspaces.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import sqlite3
@@ -14,18 +16,24 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "agent-radar"
 HOOKS_DIR = RUNTIME_DIR / "hooks"
 STATE_FILE = RUNTIME_DIR / "state.json"
+LOCK_FILE = RUNTIME_DIR / "state.lock"
+PERSIST_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "swarmbar"
+ACKED_FILE = PERSIST_DIR / "acked.json"
+
 T3_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 T3_ENV_ID_FILE = Path.home() / ".t3/userdata/environment-id"
 
-RENUDGE_INTERVAL_SEC = 300   # 5 minutes
-MAX_RENUDGES = 3
-DONE_RECENT_WINDOW_SEC = 4 * 3600
+RENUDGE_INTERVAL_SEC = 300       # 5 minutes
+MAX_RENUDGES = 3                 # for blocked/waiting agents (done caps at 1)
+DONE_RECENT_WINDOW_SEC = 45 * 60 # 45 minutes; stale completions older than this stay idle
+COLD_START_DONE_WINDOW_SEC = 15 * 60  # on cold start, do not resurrect >15m-old completed threads
 HOOK_STALE_SEC = 6 * 3600
+ACK_RETENTION_SEC = 24 * 3600
 
 TERMINAL_CLASSES = (
     "ghostty",
@@ -57,6 +65,37 @@ def clean_title(title: str, fallback: str = "") -> str:
     ):
         t = t[1:].lstrip()
     return t or fallback or "Untitled"
+
+
+def normalize_text(s: str) -> str:
+    return (
+        (s or "")
+        .lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .strip()
+    )
+
+
+def title_matches_window(agent_title: str, active_title: str) -> bool:
+    """Match a T3 thread title against a possibly truncated Hyprland window title."""
+    a = normalize_text(agent_title)
+    w = normalize_text(active_title)
+    if not a or not w:
+        return False
+    if a in w:
+        return True
+    # T3 window titles look like "<project> / <thread title>" and may truncate with "..." or "…"
+    thread_part = w.split(" / ", 1)[-1].strip()
+    if thread_part.endswith("..."):
+        thread_part = thread_part[:-3].strip()
+    elif thread_part.endswith("…"):
+        thread_part = thread_part[:-1].strip()
+    if len(thread_part) >= 10 and (a.startswith(thread_part) or thread_part in a):
+        return True
+    return False
 
 
 def parse_iso(ts: str | None) -> float:
@@ -103,23 +142,61 @@ def signal_waybar() -> None:
         pass
 
 
+# Concurrency-safe state and persistent ack store
+
+@contextlib.contextmanager
+def state_lock() -> Iterator[None]:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
 def load_state() -> dict[str, Any]:
     try:
         if STATE_FILE.exists():
             return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         pass
-    return {"agents": {}, "last_counts": {}}
+    return {"agents": {}, "last_counts": {}, "boot_ts": time.time()}
 
 
 def save_state(state: dict[str, Any]) -> None:
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    _atomic_write_json(STATE_FILE, state)
 
 
-# ── Single-pass /proc tree ───────────────────────────────────────────────────
+def load_acked(now: float) -> dict[str, float]:
+    """Persistent map of agent_id -> acked_at timestamp (survives reboots and list eviction)."""
+    try:
+        if ACKED_FILE.exists():
+            raw = json.loads(ACKED_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    str(k): float(v)
+                    for k, v in raw.items()
+                    if (now - float(v)) < ACK_RETENTION_SEC
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def save_acked(acked: dict[str, float], now: float) -> None:
+    pruned = {k: v for k, v in acked.items() if (now - float(v)) < ACK_RETENTION_SEC}
+    _atomic_write_json(ACKED_FILE, pruned)
+
+
+# Single-pass /proc tree
 
 def scan_proc_tree() -> tuple[dict[int, list[int]], dict[int, tuple[str, str, str]]]:
     children: dict[int, list[int]] = {}
@@ -179,9 +256,9 @@ def get_descendants(
     return out
 
 
-# ── Hook store ───────────────────────────────────────────────────────────────
+# Hook store
 
-def load_hooks(now: float) -> list[dict[str, Any]]:
+def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, Any]]:
     if not HOOKS_DIR.exists():
         return []
     out: list[dict[str, Any]] = []
@@ -190,6 +267,11 @@ def load_hooks(now: float) -> list[dict[str, Any]]:
             d = json.loads(p.read_text(encoding="utf-8"))
             ts = float(d.get("ts", 0))
             if now - ts > HOOK_STALE_SEC:
+                p.unlink(missing_ok=True)
+                continue
+            # Prune hooks belonging to dead agent processes immediately
+            agent_pid = int(d.get("agent_pid") or 0)
+            if agent_pid > 1 and live_pids is not None and agent_pid not in live_pids:
                 p.unlink(missing_ok=True)
                 continue
             out.append(d)
@@ -205,31 +287,36 @@ def match_hook(
     pids: set[int],
     cwd: str,
 ) -> dict[str, Any] | None:
-    # Match strictly by PID ancestry first; avoid broad $HOME cwd collisions!
+    # 1. Exact PID / ancestor PID match
     for h in hooks:
         if h.get("kind") and h["kind"] != kind:
             continue
-        h_pids = set(h.get("ancestors", []))
+        h_pids = set(int(x) for x in h.get("ancestors", []) if x)
+        if h.get("agent_pid"):
+            h_pids.add(int(h["agent_pid"]))
         if h.get("pid"):
             h_pids.add(int(h["pid"]))
         if h_pids and (h_pids & pids):
             return h
+    # 2. CWD fallback only for hooks without an agent_pid (never hijack another live Claude PID)
     home = str(Path.home())
     if cwd and cwd != home:
         for h in hooks:
             if h.get("kind") and h["kind"] != kind:
+                continue
+            if h.get("agent_pid"):
                 continue
             if h.get("cwd") == cwd:
                 return h
     return None
 
 
-# ── Hyprland helpers ─────────────────────────────────────────────────────────
+# Hyprland helpers
 
 def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str]:
     try:
         clients = json.loads(
-            subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=1.5)
+            subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=1.0)
         )
     except Exception:
         clients = []
@@ -237,7 +324,7 @@ def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str]:
     active_title = ""
     try:
         aw = json.loads(
-            subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=1.0)
+            subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=0.8)
         )
         active_addr = aw.get("address", "") or ""
         active_title = aw.get("title", "") or ""
@@ -278,7 +365,7 @@ def detect_agent_in_window(
     return None
 
 
-# ── Collectors ───────────────────────────────────────────────────────────────
+# Collectors
 
 def collect_terminal_agents(
     clients: list[dict[str, Any]],
@@ -331,12 +418,17 @@ def collect_terminal_agents(
             h_msg = hook.get("message", "")
             age = now - h_ts
             if h_status == "waiting" and age < 1800:
-                status = "waiting"
-                detail = h_msg or "Needs approval"
-                updated_at = h_ts
+                if spinning:
+                    status = "working"
+                    updated_at = now
+                else:
+                    status = "waiting"
+                    detail = h_msg or "Needs approval"
+                    updated_at = h_ts
             elif h_status == "working" and age < 1800:
-                if kind == "claude" and title.lstrip().startswith("✳") and age > 8:
-                    status = "done"
+                # Claude sets '✳' in window title strictly when back at the idle prompt
+                if kind == "claude" and title.lstrip().startswith("✳") and age > 6:
+                    status = "idle"
                     updated_at = h_ts
                 else:
                     status = "working"
@@ -373,15 +465,58 @@ def collect_terminal_agents(
     return agents, {"t3": t3_window, "herdr": herdr_window}
 
 
-def collect_t3_agents(t3_win: dict[str, Any], now: float) -> list[dict[str, Any]]:
+def collect_t3_agents(
+    t3_win: dict[str, Any],
+    now: float,
+    acked_map: dict[str, float],
+    is_cold_start: bool = False,
+) -> list[dict[str, Any]]:
     if not T3_DB.exists():
         return []
     agents: list[dict[str, Any]] = []
     try:
-        conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.8)
+        conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.6)
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
+            WITH candidate_threads AS (
+              -- Always include threads with active runs, pending requests, or active child runs
+              SELECT t.thread_id
+              FROM orchestration_v2_projection_threads t
+              WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+                AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
+                     OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
+                AND (
+                  EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runtime_requests req
+                    WHERE req.thread_id = t.thread_id AND req.status = 'pending'
+                  )
+                  OR (SELECT r.status FROM orchestration_v2_projection_runs r
+                      WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+                      ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1)
+                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                  OR EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_threads c
+                    WHERE json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id
+                      AND c.deleted_at IS NULL AND c.archived_at IS NULL
+                      AND (SELECT cr.status FROM orchestration_v2_projection_runs cr
+                           WHERE cr.thread_id = c.thread_id AND cr.status NOT IN ('rolled_back', 'cancelled')
+                           ORDER BY cr.ordinal DESC, cr.run_id DESC LIMIT 1)
+                          IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                  )
+                )
+              UNION
+              -- Plus the 20 most recently updated top-level threads
+              SELECT thread_id FROM (
+                SELECT t.thread_id
+                FROM orchestration_v2_projection_threads t
+                WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+                  AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
+                       OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
+                ORDER BY t.updated_at DESC
+                LIMIT 20
+              )
+            )
             SELECT
               t.thread_id,
               COALESCE(p.title, '') AS project,
@@ -389,41 +524,40 @@ def collect_t3_agents(t3_win: dict[str, Any], now: float) -> list[dict[str, Any]
               t.default_provider,
               t.updated_at,
               (SELECT r.status FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id
-               ORDER BY (r.completed_at IS NULL) DESC, r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_status,
+               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_status,
               (SELECT r.requested_at FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id
-               ORDER BY (r.completed_at IS NULL) DESC, r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_created,
+               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_created,
               (SELECT r.completed_at FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id
-               ORDER BY (r.completed_at IS NULL) DESC, r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
+               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
               (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests req
                WHERE req.thread_id = t.thread_id AND req.status = 'pending') AS pending_reqs,
               (SELECT COUNT(*) FROM orchestration_v2_projection_threads c
                WHERE json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id
                  AND c.deleted_at IS NULL AND c.archived_at IS NULL
-                 AND EXISTS (
-                   SELECT 1 FROM orchestration_v2_projection_runs cr
-                   WHERE cr.thread_id = c.thread_id
-                     AND cr.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                 )) AS active_children,
+                 AND (SELECT cr.status FROM orchestration_v2_projection_runs cr
+                      WHERE cr.thread_id = c.thread_id AND cr.status NOT IN ('rolled_back', 'cancelled')
+                      ORDER BY cr.ordinal DESC, cr.run_id DESC LIMIT 1)
+                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              ) AS active_children,
               json_extract(t.payload_json, '$.settledAt') AS settled_at
-            FROM orchestration_v2_projection_threads t
+            FROM candidate_threads ct
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = ct.thread_id
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
-            WHERE t.deleted_at IS NULL
-              AND t.archived_at IS NULL
-              AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
-                   OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
             ORDER BY t.updated_at DESC
-            LIMIT 25
             """
         ).fetchall()
         conn.close()
     except Exception:
         return []
 
-    done_count = 0
+    done_window = COLD_START_DONE_WINDOW_SEC if is_cold_start else DONE_RECENT_WINDOW_SEC
+    unacked_done_count = 0
+
     for r in rows:
+        aid = f"t3:{r['thread_id']}"
         run_status = (r["run_status"] or "").lower()
         pending_reqs = int(r["pending_reqs"] or 0)
         active_children = int(r["active_children"] or 0)
@@ -450,19 +584,22 @@ def collect_t3_agents(t3_win: dict[str, Any], now: float) -> list[dict[str, Any]
                 detail = proj or r["default_provider"] or ""
             ref_ts = created_ts
         elif active_children > 0:
-            # Parent turn ended while waiting on live delegated children — still active, NOT ready for review!
+            # Parent turn ended while waiting on live delegated children, so it is still active.
             status = "working"
             sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = completed_ts or updated_ts
-        elif run_status in ("error", "failed") and (now - updated_ts) < 6 * 3600:
+        elif run_status in ("error", "failed") and (now - updated_ts) < 2 * 3600:
             status = "error"
             detail = proj or "Run failed"
             ref_ts = updated_ts
-        elif run_status == "completed" and not settled and (now - completed_ts) < DONE_RECENT_WINDOW_SEC:
-            if done_count >= 5:
-                continue
-            done_count += 1
+        elif run_status == "completed" and not settled and (now - completed_ts) < done_window:
+            # Do not let already-acked threads consume one of the 5 fresh ready slots
+            already_acked = acked_map.get(aid, 0.0) >= completed_ts
+            if not already_acked:
+                if unacked_done_count >= 5:
+                    continue
+                unacked_done_count += 1
             status = "done"
             detail = proj
             ref_ts = completed_ts
@@ -471,7 +608,7 @@ def collect_t3_agents(t3_win: dict[str, Any], now: float) -> list[dict[str, Any]
 
         agents.append(
             {
-                "id": f"t3:{r['thread_id']}",
+                "id": aid,
                 "source": "t3",
                 "kind": "t3",
                 "title": (r["title"] or "Untitled thread").strip(),
@@ -490,7 +627,7 @@ def collect_t3_agents(t3_win: dict[str, Any], now: float) -> list[dict[str, Any]
 def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str, Any]]:
     try:
         out = subprocess.check_output(
-            ["hd-talk", "list"], text=True, stderr=subprocess.DEVNULL, timeout=1.2
+            ["hd-talk", "list"], text=True, stderr=subprocess.DEVNULL, timeout=0.9
         )
     except Exception:
         return []
@@ -538,9 +675,22 @@ def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str
     return agents
 
 
-# ── State machine + ADHD nudge engine ────────────────────────────────────────
+# State machine and ADHD nudge engine
 
 STATUS_ORDER = {"waiting": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
+
+
+def _collect_all_raw(now: float, acked_map: dict[str, float], is_cold_start: bool) -> tuple[list[dict[str, Any]], str, str]:
+    clients, active_addr, active_title = get_hypr_clients()
+    children, info = scan_proc_tree()
+    live_pids = set(info.keys())
+    hooks = load_hooks(now, live_pids=live_pids)
+
+    term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now)
+    t3_agents = collect_t3_agents(special_wins["t3"], now, acked_map, is_cold_start=is_cold_start)
+    herdr_agents = collect_herdr_agents(special_wins["herdr"], now)
+
+    return term_agents + t3_agents + herdr_agents, active_addr, active_title
 
 
 def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
@@ -553,179 +703,185 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             return d
         except Exception:
             pass
+
     now = time.time()
-    clients, active_addr, active_title = get_hypr_clients()
-    children, info = scan_proc_tree()
-    hooks = load_hooks(now)
+    pre_acked = load_acked(now)
+    is_cold_start = not STATE_FILE.exists()
 
-    term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now)
-    t3_agents = collect_t3_agents(special_wins["t3"], now)
-    herdr_agents = collect_herdr_agents(special_wins["herdr"], now)
+    # Collect external sources outside the state lock so I/O never blocks ack/focus
+    raw_agents, active_addr, active_title = _collect_all_raw(now, pre_acked, is_cold_start)
 
-    raw_agents = term_agents + t3_agents + herdr_agents
+    with state_lock():
+        state = load_state()
+        acked_map = load_acked(now)
+        acked_dirty = False
+        prev_map: dict[str, Any] = state.get("agents", {})
+        new_map: dict[str, Any] = {}
+        nudges: list[dict[str, Any]] = []
 
-    state = load_state()
-    prev_map: dict[str, Any] = state.get("agents", {})
-    new_map: dict[str, Any] = {}
-    nudges: list[dict[str, Any]] = []
+        for a in raw_agents:
+            aid = a["id"]
+            st = a["status"]
+            prev = prev_map.get(aid, {})
+            prev_st = prev.get("status", "")
+            status_since = float(prev.get("status_since", 0) or 0)
+            last_nudged = float(prev.get("last_nudged", 0) or 0)
+            renudge_count = int(prev.get("renudge_count", 0) or 0)
+            acked_status = prev.get("acked_status", "")
+            acked_at = max(float(prev.get("acked_at", 0) or 0), float(acked_map.get(aid, 0) or 0))
+            live_alert = bool(prev.get("live_alert", False))
 
-    for a in raw_agents:
-        aid = a["id"]
-        st = a["status"]
-        prev = prev_map.get(aid, {})
-        prev_st = prev.get("status", "")
-        status_since = float(prev.get("status_since", 0) or 0)
-        last_nudged = float(prev.get("last_nudged", 0) or 0)
-        renudge_count = int(prev.get("renudge_count", 0) or 0)
-        acked_status = prev.get("acked_status", "")
-        acked_at = float(prev.get("acked_at", 0) or 0)
-        live_alert = bool(prev.get("live_alert", False))
+            if a["source"] in ("terminal", "herdr") and prev_st == "working" and st == "idle":
+                st = "done"
+                a["status"] = "done"
 
-        if a["source"] in ("terminal", "herdr") and prev_st == "working" and st == "idle":
-            st = "done"
-            a["status"] = "done"
-
-        if (
-            a["source"] in ("terminal", "herdr")
-            and prev_st == "done"
-            and st == "idle"
-            and acked_status != "done"
-            and (now - status_since) < 7200
-        ):
-            st = "done"
-            a["status"] = "done"
-
-        if st != prev_st or not status_since:
-            if not prev_st and a.get("updatedAt"):
-                status_since = float(a["updatedAt"])
-            else:
-                status_since = now
-            last_nudged = 0.0
-            renudge_count = 0
-            # Only arm ADHD re-nudges for fresh transitions we actually witnessed
-            # (or waiting agents), NEVER for hours-old pre-existing completed threads!
-            live_alert = bool(prev_st and st in ("waiting", "done")) or (st == "waiting")
-            if st != acked_status:
-                acked_status = ""
-                acked_at = 0.0
-
-        # Auto-acknowledge if user is already focused on that terminal window OR viewing that exact T3 thread
-        t3_viewing = (
-            a["source"] == "t3"
-            and active_addr
-            and a.get("address") == active_addr
-            and a.get("title")
-            and a["title"].lower() in active_title.lower()
-        )
-        term_viewing = (
-            a["source"] == "terminal"
-            and active_addr
-            and a.get("address") == active_addr
-        )
-        if (
-            (term_viewing or t3_viewing)
-            and st in ("done", "waiting")
-            and (now - status_since) > 3.0
-        ):
-            acked_status = st
-            acked_at = now
-
-        is_acked = acked_status == st and acked_at >= status_since
-        display_status = "idle" if (st == "done" and is_acked) else st
-        a["status"] = display_status
-        a["rawStatus"] = st
-        a["acked"] = is_acked
-        a["since"] = status_since
-        a["age"] = fmt_age(now - status_since)
-
-        if emit_nudges and prev_st:
-            ws_tag = f"WS {a['workspace']}" if a.get("workspace") else a["source"].upper()
-            kind_label = "T3 Code" if a["kind"] == "t3" else a["kind"].capitalize()
-            if st == "waiting" and prev_st != "waiting":
-                nudges.append(
-                    {
-                        "appName": kind_label,
-                        "summary": a["title"][:60],
-                        "body": f"{a['detail'] or 'Needs input'} · {ws_tag}",
-                        "kind": "critical",
-                        "timeoutMs": 9500,
-                        "agentId": aid,
-                    }
-                )
-                last_nudged = now
-            elif st == "error" and prev_st != "error":
-                nudges.append(
-                    {
-                        "appName": kind_label,
-                        "summary": a["title"][:60],
-                        "body": f"{a['detail'] or 'Run failed'} · {ws_tag}",
-                        "kind": "critical",
-                        "timeoutMs": 9500,
-                        "agentId": aid,
-                    }
-                )
-                last_nudged = now
-            elif st == "done" and prev_st == "working":
-                nudges.append(
-                    {
-                        "appName": f"{kind_label} · Done",
-                        "summary": a["title"][:60],
-                        "body": f"Click to jump · {ws_tag}",
-                        "kind": "ai",
-                        "timeoutMs": 7500,
-                        "agentId": aid,
-                    }
-                )
-                last_nudged = now
-            elif (
-                live_alert
-                and st in ("waiting", "done")
-                and not is_acked
-                and renudge_count < (MAX_RENUDGES if st == "waiting" else 1)
-                and (now - status_since) >= RENUDGE_INTERVAL_SEC
-                and (now - last_nudged) >= RENUDGE_INTERVAL_SEC
+            if (
+                a["source"] in ("terminal", "herdr")
+                and prev_st == "done"
+                and st == "idle"
+                and acked_status != "done"
+                and acked_at < status_since
+                and (now - status_since) < DONE_RECENT_WINDOW_SEC
             ):
-                verb = "Waiting for input" if st == "waiting" else "Ready to review"
-                nudges.append(
-                    {
-                        "appName": f"{kind_label} · {fmt_age(now - status_since)}",
-                        "summary": a["title"][:60],
-                        "body": f"{verb} · {ws_tag}",
-                        "kind": "recall",
-                        "timeoutMs": 8500,
-                        "agentId": aid,
-                    }
-                )
-                last_nudged = now
-                renudge_count += 1
+                st = "done"
+                a["status"] = "done"
 
-        new_map[aid] = {
-            "status": st,
-            "status_since": status_since,
-            "last_nudged": last_nudged,
-            "renudge_count": renudge_count,
-            "acked_status": acked_status,
-            "acked_at": acked_at,
-            "live_alert": live_alert,
-        }
+            if st != prev_st or not status_since:
+                if not prev_st and a.get("updatedAt"):
+                    status_since = float(a["updatedAt"])
+                else:
+                    status_since = now
+                last_nudged = 0.0
+                renudge_count = 0
+                live_alert = bool(prev_st and st in ("waiting", "done")) or (st == "waiting")
+                if st != acked_status and acked_at < status_since:
+                    acked_status = ""
+                    acked_at = 0.0
 
-    raw_agents.sort(
-        key=lambda x: (STATUS_ORDER.get(x["status"], 9), -float(x.get("since", 0)))
-    )
+            # Auto-acknowledge when user is actively viewing that terminal or T3 thread
+            t3_viewing = (
+                a["source"] == "t3"
+                and active_addr
+                and a.get("address") == active_addr
+                and title_matches_window(a.get("title", ""), active_title)
+            )
+            term_viewing = (
+                a["source"] == "terminal"
+                and active_addr
+                and a.get("address") == active_addr
+            )
+            if (
+                (term_viewing or t3_viewing)
+                and st in ("done", "waiting")
+                and (now - status_since) > 3.0
+            ):
+                acked_status = st
+                acked_at = now
+                if acked_map.get(aid, 0.0) < now:
+                    acked_map[aid] = now
+                    acked_dirty = True
 
-    counts = {"waiting": 0, "error": 0, "done": 0, "working": 0, "idle": 0, "total": len(raw_agents)}
-    for a in raw_agents:
-        s = a["status"]
-        if s in counts:
-            counts[s] += 1
+            # Persistent ack check: an ack recorded at or after status_since clears done/error
+            is_acked = (acked_at >= status_since) and (acked_status == st or st in ("done", "error"))
+            display_status = "idle" if (st in ("done", "error") and is_acked) else st
+            a["status"] = display_status
+            a["rawStatus"] = st
+            a["acked"] = is_acked
+            a["since"] = status_since
+            a["age"] = fmt_age(now - status_since)
 
-    if emit_nudges:
-        prev_counts = state.get("last_counts", {})
-        state["agents"] = new_map
-        state["last_counts"] = counts
-        save_state(state)
-        if prev_counts != counts:
-            signal_waybar()
+            if emit_nudges and prev_st:
+                ws_tag = f"WS {a['workspace']}" if a.get("workspace") else a["source"].upper()
+                kind_label = "T3 Code" if a["kind"] == "t3" else a["kind"].capitalize()
+                if st == "waiting" and prev_st != "waiting":
+                    nudges.append(
+                        {
+                            "appName": kind_label,
+                            "summary": a["title"][:60],
+                            "body": f"{a['detail'] or 'Needs input'} · {ws_tag}",
+                            "kind": "critical",
+                            "timeoutMs": 9500,
+                            "agentId": aid,
+                        }
+                    )
+                    last_nudged = now
+                elif st == "error" and prev_st != "error":
+                    nudges.append(
+                        {
+                            "appName": kind_label,
+                            "summary": a["title"][:60],
+                            "body": f"{a['detail'] or 'Run failed'} · {ws_tag}",
+                            "kind": "critical",
+                            "timeoutMs": 9500,
+                            "agentId": aid,
+                        }
+                    )
+                    last_nudged = now
+                elif st == "done" and prev_st == "working" and not is_acked:
+                    nudges.append(
+                        {
+                            "appName": f"{kind_label} · Done",
+                            "summary": a["title"][:60],
+                            "body": f"Click to jump · {ws_tag}",
+                            "kind": "ai",
+                            "timeoutMs": 7500,
+                            "agentId": aid,
+                        }
+                    )
+                    last_nudged = now
+                elif (
+                    live_alert
+                    and st in ("waiting", "done")
+                    and not is_acked
+                    and renudge_count < (MAX_RENUDGES if st == "waiting" else 1)
+                    and (now - status_since) >= RENUDGE_INTERVAL_SEC
+                    and (now - last_nudged) >= RENUDGE_INTERVAL_SEC
+                ):
+                    verb = "Waiting for input" if st == "waiting" else "Ready to review"
+                    nudges.append(
+                        {
+                            "appName": f"{kind_label} · {fmt_age(now - status_since)}",
+                            "summary": a["title"][:60],
+                            "body": f"{verb} · {ws_tag}",
+                            "kind": "recall",
+                            "timeoutMs": 8500,
+                            "agentId": aid,
+                        }
+                    )
+                    last_nudged = now
+                    renudge_count += 1
+
+            new_map[aid] = {
+                "status": st,
+                "status_since": status_since,
+                "last_nudged": last_nudged,
+                "renudge_count": renudge_count,
+                "acked_status": acked_status,
+                "acked_at": acked_at,
+                "live_alert": live_alert,
+            }
+
+        raw_agents.sort(
+            key=lambda x: (STATUS_ORDER.get(x["status"], 9), -float(x.get("since", 0)))
+        )
+
+        counts = {"waiting": 0, "error": 0, "done": 0, "working": 0, "idle": 0, "total": len(raw_agents)}
+        for a in raw_agents:
+            s = a["status"]
+            if s in counts:
+                counts[s] += 1
+
+        if emit_nudges:
+            prev_counts = state.get("last_counts", {})
+            state["agents"] = new_map
+            state["last_counts"] = counts
+            save_state(state)
+            if acked_dirty:
+                save_acked(acked_map, now)
+            if prev_counts != counts:
+                signal_waybar()
+        elif acked_dirty:
+            save_acked(acked_map, now)
 
     return {
         "counts": counts,
@@ -735,7 +891,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
     }
 
 
-# ── CLI commands ─────────────────────────────────────────────────────────────
+# CLI commands
 
 def cmd_waybar() -> None:
     snap = build_snapshot(emit_nudges=False)
@@ -786,18 +942,23 @@ def cmd_focus(agent_id: str) -> None:
     snap = build_snapshot(emit_nudges=False)
     target = next((a for a in snap["agents"] if a["id"] == agent_id), None)
 
-    state = load_state()
-    entry = state.get("agents", {}).get(agent_id)
-    if entry:
-        entry["acked_status"] = entry.get("status", "")
-        entry["acked_at"] = time.time()
-        save_state(state)
-        signal_waybar()
+    now = time.time()
+    with state_lock():
+        state = load_state()
+        acked_map = load_acked(now)
+        entry = state.get("agents", {}).get(agent_id)
+        if entry:
+            entry["acked_status"] = entry.get("status", "")
+            entry["acked_at"] = now
+            save_state(state)
+        acked_map[agent_id] = now
+        save_acked(acked_map, now)
+    signal_waybar()
 
     if not target:
         return
 
-    # 1. Switch workspace & focus exact Hyprland window (supports both Hyprland Lua & classic syntax)
+    # 1. Switch workspace and focus exact Hyprland window (supports Hyprland Lua and classic syntax)
     addr = target.get("address") or ""
     ws = int(target.get("workspace") or 0)
     if addr:
@@ -827,7 +988,7 @@ def cmd_focus(agent_id: str) -> None:
                 stderr=subprocess.DEVNULL,
             )
 
-    # 2. For T3 Code threads, deep-link directly into that exact thread!
+    # 2. For T3 Code threads, deep-link directly into that exact thread
     if target.get("source") == "t3" and target.get("threadId"):
         env_id = get_t3_env_id()
         if env_id:
@@ -846,28 +1007,47 @@ def cmd_focus(agent_id: str) -> None:
 
 
 def cmd_ack(agent_id: str) -> None:
-    state = load_state()
-    entry = state.get("agents", {}).get(agent_id)
-    if entry:
-        entry["acked_status"] = entry.get("status", "")
-        entry["acked_at"] = time.time()
-        save_state(state)
-        signal_waybar()
+    now = time.time()
+    with state_lock():
+        state = load_state()
+        acked_map = load_acked(now)
+        entry = state.get("agents", {}).get(agent_id)
+        if entry:
+            entry["acked_status"] = entry.get("status", "")
+            entry["acked_at"] = now
+            save_state(state)
+        acked_map[agent_id] = now
+        save_acked(acked_map, now)
+    signal_waybar()
 
 
 def cmd_ack_all() -> None:
-    state = load_state()
+    snap = build_snapshot(emit_nudges=False)
     now = time.time()
-    for entry in state.get("agents", {}).values():
-        if entry.get("status") in ("waiting", "done", "error"):
-            entry["acked_status"] = entry["status"]
-            entry["acked_at"] = now
-    save_state(state)
+    with state_lock():
+        state = load_state()
+        acked_map = load_acked(now)
+        agents_map = state.setdefault("agents", {})
+        for a in snap["agents"]:
+            aid = a["id"]
+            st = a.get("rawStatus") or a.get("status")
+            if st in ("waiting", "done", "error"):
+                acked_map[aid] = now
+                entry = agents_map.setdefault(aid, {"status": st, "status_since": a.get("since", now)})
+                entry["acked_status"] = st
+                entry["acked_at"] = now
+        for aid, entry in agents_map.items():
+            if entry.get("status") in ("waiting", "done", "error"):
+                entry["acked_status"] = entry["status"]
+                entry["acked_at"] = now
+                acked_map[aid] = now
+        save_state(state)
+        save_acked(acked_map, now)
     signal_waybar()
 
 
 def cmd_hook(event: str) -> None:
-    """Fast, non-blocking hook handler for Claude Code / OMP / custom agents."""
+    """Fast, non-blocking hook handler for Claude Code, OMP, and custom agents."""
     raw = ""
     try:
         if not sys.stdin.isatty():
@@ -894,7 +1074,7 @@ def cmd_hook(event: str) -> None:
     elif ev in ("notification", "waiting", "permission"):
         ntype = (payload.get("notification_type") or "").lower()
         msg = (payload.get("message") or "").strip()
-        # Claude fires idle_prompt after 60s of sitting idle at the prompt — NOT urgent!
+        # Claude fires idle_prompt after 60s of sitting idle at the prompt, which is not urgent.
         if ntype == "idle_prompt" or "waiting for your input" in msg.lower():
             status = "idle"
             message = ""
@@ -906,12 +1086,16 @@ def cmd_hook(event: str) -> None:
         message = ""
 
     ancestors: list[int] = []
+    agent_pid = 0
     cur = os.getpid()
     for _ in range(8):
         try:
             st = Path(f"/proc/{cur}/stat").read_text(errors="ignore")
             rp = st.rfind(")")
+            comm = st[st.find("(") + 1 : rp].lower()
             ppid = int(st[rp + 2 :].split()[1])
+            if cur != os.getpid() and not agent_pid and comm in ("claude", "omp", "codex", "opencode", "agy", "agy2", "pi", "gemini"):
+                agent_pid = cur
             if ppid <= 1:
                 break
             ancestors.append(ppid)
@@ -928,11 +1112,11 @@ def cmd_hook(event: str) -> None:
         "message": message[:120],
         "cwd": cwd,
         "pid": os.getppid(),
+        "agent_pid": agent_pid,
         "ancestors": ancestors,
         "ts": time.time(),
     }
-    f = HOOKS_DIR / f"{safe_id}.json"
-    f.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(HOOKS_DIR / f"{safe_id}.json", rec)
     signal_waybar()
 
 
