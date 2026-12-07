@@ -1,0 +1,13 @@
+#custom-agents {
+  font-weight: 600;
+  color: @overlay2;
+  padding: 0 8px;
+  border-left: 1px solid alpha(@text, 0.08);
+  transition: color 0.15s ease, background 0.15s ease;
+}
+#custom-agents.waiting      { color: @yellow; font-weight: 700; }
+#custom-agents.working-done { color: @teal; }
+#custom-agents.working      { color: @sky; }
+#custom-agents.done         { color: @green; }
+#custom-agents.idle         { color: @overlay0; font-weight: 500; }
+#custom-agents:hover        { color: #ffffff; }

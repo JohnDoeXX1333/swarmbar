@@ -1,0 +1,11 @@
+// Add "custom/agents" to your Waybar modules-center (or group/center)
+"custom/agents": {
+  "exec": "python3 $HOME/.config/quickshell/agent-radar.py waybar",
+  "return-type": "json",
+  "interval": 4,
+  "signal": 12,
+  "format": "{}",
+  "tooltip": true,
+  "on-click": "qs ipc call agents toggle",
+  "on-click-right": "python3 $HOME/.config/quickshell/agent-radar.py ack-all"
+}

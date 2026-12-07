@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+QS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+mkdir -p "$QS_DIR"
+
+echo "Installing Swarmbar into $QS_DIR ..."
+install -m 755 "$SCRIPT_DIR/quickshell/agent-radar.py" "$QS_DIR/agent-radar.py"
+install -m 644 "$SCRIPT_DIR/quickshell/AgentsOverlay.qml" "$QS_DIR/AgentsOverlay.qml"
+install -m 644 "$SCRIPT_DIR/quickshell/NotificationsOverlay.qml" "$QS_DIR/NotificationsOverlay.qml"
+
+if [[ ! -f "$QS_DIR/Theme.qml" ]]; then
+  install -m 644 "$SCRIPT_DIR/quickshell/Theme.qml" "$QS_DIR/Theme.qml"
+fi
+if [[ ! -f "$QS_DIR/shell.qml" ]]; then
+  install -m 644 "$SCRIPT_DIR/quickshell/shell.example.qml" "$QS_DIR/shell.qml"
+fi
+if [[ ! -f "$QS_DIR/qmldir" ]]; then
+  install -m 644 "$SCRIPT_DIR/quickshell/qmldir.example" "$QS_DIR/qmldir"
+elif ! grep -q "AgentsOverlay" "$QS_DIR/qmldir"; then
+  echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
+fi
+
+echo ""
+echo "Done! Next steps:"
+echo "  1. Add waybar/module.jsonc + waybar/style.css to ~/.config/waybar/"
+echo "  2. Add hypr/bind.conf (or hypr/bind.lua) to ~/.config/hypr/"
+echo "  3. (Optional) Merge claude/hooks.json into ~/.claude/settings.json"
+echo "  4. Reload Quickshell, Waybar, and Hyprland, then press Super+B"
