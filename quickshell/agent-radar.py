@@ -226,7 +226,7 @@ def match_hook(
 
 # ── Hyprland helpers ─────────────────────────────────────────────────────────
 
-def get_hypr_clients() -> tuple[list[dict[str, Any]], str]:
+def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str]:
     try:
         clients = json.loads(
             subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=1.5)
@@ -234,14 +234,16 @@ def get_hypr_clients() -> tuple[list[dict[str, Any]], str]:
     except Exception:
         clients = []
     active_addr = ""
+    active_title = ""
     try:
         aw = json.loads(
             subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=1.0)
         )
         active_addr = aw.get("address", "") or ""
+        active_title = aw.get("title", "") or ""
     except Exception:
         pass
-    return clients, active_addr
+    return clients, active_addr, active_title
 
 
 def detect_agent_in_window(
@@ -552,7 +554,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
         except Exception:
             pass
     now = time.time()
-    clients, active_addr = get_hypr_clients()
+    clients, active_addr, active_title = get_hypr_clients()
     children, info = scan_proc_tree()
     hooks = load_hooks(now)
 
@@ -607,11 +609,21 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 acked_status = ""
                 acked_at = 0.0
 
-        # Auto-acknowledge terminal agent if user is focused on its window
-        if (
+        # Auto-acknowledge if user is already focused on that terminal window OR viewing that exact T3 thread
+        t3_viewing = (
+            a["source"] == "t3"
+            and active_addr
+            and a.get("address") == active_addr
+            and a.get("title")
+            and a["title"].lower() in active_title.lower()
+        )
+        term_viewing = (
             a["source"] == "terminal"
             and active_addr
             and a.get("address") == active_addr
+        )
+        if (
+            (term_viewing or t3_viewing)
             and st in ("done", "waiting")
             and (now - status_since) > 3.0
         ):
@@ -669,7 +681,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 live_alert
                 and st in ("waiting", "done")
                 and not is_acked
-                and renudge_count < MAX_RENUDGES
+                and renudge_count < (MAX_RENUDGES if st == "waiting" else 1)
                 and (now - status_since) >= RENUDGE_INTERVAL_SEC
                 and (now - last_nudged) >= RENUDGE_INTERVAL_SEC
             ):
