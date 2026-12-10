@@ -278,11 +278,11 @@ Scope {
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
         anchors {
-            bottom: true
+            top: true
             right: true
         }
         margins {
-            bottom: 16
+            top: 48
             right: 16
         }
 
@@ -319,10 +319,10 @@ Scope {
                     property real progress: 1.0
                     property bool entered: false
 
-                    readonly property color accent: cardKind === "critical" ? Theme.warning
-                        : (cardKind === "ai" ? Theme.success
-                        : (cardKind === "recall" ? Theme.primary
-                        : (cardKind === "low" ? "#5b6070" : Theme.secondary)))
+                    readonly property color accent: cardKind === "critical" ? "#f5b951"
+                        : (cardKind === "ai" ? "#34d399"
+                        : (cardKind === "recall" ? "#f5b951"
+                        : (cardKind === "low" ? "#64748b" : "#38bdf8")))
 
                     Component.onCompleted: enterTimer.start()
 
@@ -373,9 +373,13 @@ Scope {
                         radius: 12
                         clip: true
 
-                        color: cardWrap.hovered ? "#f9262c3b" : "#f71d212c"
+                        color: cardWrap.hovered ? "#e4181d29" : "#dc11141c"
                         border.width: 1
-                        border.color: cardWrap.hovered ? "#4f5a78" : "#3c445c"
+                        border.color: cardWrap.hovered
+                            ? Theme.withAlpha(cardWrap.accent, 0.50)
+                            : (cardWrap.cardKind === "critical" || cardWrap.cardKind === "recall"
+                                ? Theme.withAlpha("#f5b951", 0.34)
+                                : Theme.withAlpha("#ffffff", 0.12))
 
                         Behavior on color { ColorAnimation { duration: 120 } }
                         Behavior on border.color { ColorAnimation { duration: 140 } }
