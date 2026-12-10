@@ -319,10 +319,10 @@ Scope {
                     property real progress: 1.0
                     property bool entered: false
 
-                    readonly property color accent: cardKind === "critical" ? "#f5b951"
-                        : (cardKind === "ai" ? "#34d399"
-                        : (cardKind === "recall" ? "#f5b951"
-                        : (cardKind === "low" ? "#64748b" : "#38bdf8")))
+                    readonly property color accent: cardKind === "critical" ? "#eab308"
+                        : (cardKind === "ai" ? "#4ade80"
+                        : (cardKind === "recall" ? "#eab308"
+                        : (cardKind === "low" ? "#52525b" : "#a1a1aa")))
 
                     Component.onCompleted: enterTimer.start()
 
@@ -373,32 +373,16 @@ Scope {
                         radius: 12
                         clip: true
 
-                        color: cardWrap.hovered ? "#e4181d29" : "#dc11141c"
+                        color: cardWrap.hovered ? "#18181b" : "#111113"
                         border.width: 1
                         border.color: cardWrap.hovered
-                            ? Theme.withAlpha(cardWrap.accent, 0.50)
+                            ? "#3f3f46"
                             : (cardWrap.cardKind === "critical" || cardWrap.cardKind === "recall"
-                                ? Theme.withAlpha("#f5b951", 0.34)
-                                : Theme.withAlpha("#ffffff", 0.12))
+                                ? "#715318"
+                                : "#27272a")
 
                         Behavior on color { ColorAnimation { duration: 120 } }
                         Behavior on border.color { ColorAnimation { duration: 140 } }
-
-                        // Subtle prismatic 1px top highlight tinted by semantic accent
-                        Rectangle {
-                            anchors.top: parent.top
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.leftMargin: 16
-                            anchors.rightMargin: 16
-                            height: 1
-                            gradient: Gradient {
-                                orientation: Gradient.Horizontal
-                                GradientStop { position: 0.0; color: "transparent" }
-                                GradientStop { position: 0.5; color: Theme.withAlpha(cardWrap.accent, 0.50) }
-                                GradientStop { position: 1.0; color: "transparent" }
-                            }
-                        }
 
                         // Quiet 1px bottom countdown hairline
                         Rectangle {
@@ -406,7 +390,7 @@ Scope {
                             anchors.left: parent.left
                             height: 1
                             width: parent.width * cardWrap.progress
-                            opacity: cardWrap.hovered ? 0.55 : 0.30
+                            opacity: cardWrap.hovered ? 0.50 : 0.25
                             color: cardWrap.accent
                         }
 

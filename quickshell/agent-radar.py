@@ -60,7 +60,7 @@ def has_spinner(title: str) -> bool:
 def clean_title(title: str, fallback: str = "") -> str:
     t = (title or "").strip()
     while t and (
-        t[0] in ("✳", "π", ">", "·", "•", " ", "⏳")
+        t[0] in ("✳", "π", ">", "·", "•", " ", "⏳", "◐", "◓", "◑", "◒")
         or (0x2800 <= ord(t[0]) <= 0x28FF)
     ):
         t = t[1:].lstrip()
