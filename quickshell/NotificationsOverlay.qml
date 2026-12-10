@@ -498,7 +498,7 @@ Scope {
                         blur: 24
                         spread: -3
                         offset.y: 8
-                        color: "#99000000"
+                        color: Swarm.shadowSoft
                     }
 
                     Rectangle {

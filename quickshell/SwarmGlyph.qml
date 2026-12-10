@@ -8,7 +8,7 @@ Item {
     id: glyph
 
     property string name: "agent"
-    property color color: "#f4f1ea"
+    property color color: Swarm.text
     property real size: 14
     property real stroke: 1.5
 

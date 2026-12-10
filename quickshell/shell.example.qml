@@ -22,6 +22,8 @@ ShellRoot {
         function close(): void { agents.close() }
         function refresh(): void { agents.refreshNow() }
         function ackAll(): void { agents.ackAll() }
+        function setTheme(name: string): void { Swarm.setTheme(name) }
+        function cycleTheme(): void { Swarm.cycleTheme() }
     }
 
     IpcHandler {

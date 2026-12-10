@@ -11,6 +11,7 @@ Scope {
     property bool open: false
     property bool pendingRefresh: false
     property bool searchOpen: false
+    property bool themePickerOpen: false
     property string activeFilter: "all" // "all" | "waiting" | "working" | "done" | "idle"
     property string searchQuery: ""
     property int selectedIndex: 0
@@ -60,6 +61,7 @@ Scope {
         } else {
             activeFilter = "all"
             searchOpen = false
+            themePickerOpen = false
             searchQuery = ""
             if (searchInput) searchInput.text = ""
             selectedIndex = 0
@@ -73,11 +75,13 @@ Scope {
     function close() {
         open = false
         searchOpen = false
+        themePickerOpen = false
         searchQuery = ""
         if (searchInput) searchInput.text = ""
     }
 
     function openSearch() {
+        themePickerOpen = false
         searchOpen = true
         searchFocusTimer.restart()
     }
@@ -520,8 +524,17 @@ Scope {
                 if (ev.key === Qt.Key_Slash || ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_F)) {
                     agentsScope.openSearch()
                     ev.accepted = true
+                } else if (ev.key === Qt.Key_T) {
+                    if (ev.modifiers & Qt.ShiftModifier) Swarm.cycleTheme()
+                    else agentsScope.themePickerOpen = !agentsScope.themePickerOpen
+                    ev.accepted = true
+                } else if (agentsScope.themePickerOpen && ev.key >= Qt.Key_1 && ev.key < Qt.Key_1 + Swarm.themes.length) {
+                    Swarm.setTheme(Swarm.themes[ev.key - Qt.Key_1].id)
+                    ev.accepted = true
                 } else if (ev.key === Qt.Key_Escape) {
-                    if (agentsScope.searchOpen || agentsScope.searchQuery.length > 0) {
+                    if (agentsScope.themePickerOpen) {
+                        agentsScope.themePickerOpen = false
+                    } else if (agentsScope.searchOpen || agentsScope.searchQuery.length > 0) {
                         agentsScope.closeSearch()
                     } else if (agentsScope.activeFilter !== "all") {
                         agentsScope.setFilter("all")
@@ -557,7 +570,7 @@ Scope {
                 blur: 30
                 spread: -3
                 offset.y: 10
-                color: "#a6000000"
+                color: Swarm.shadow
                 opacity: panelCard.opacity
             }
 
@@ -828,7 +841,7 @@ Scope {
                     // ── Session list ──
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.min(516, listCol.implicitHeight + 14)
+                        Layout.preferredHeight: Math.min(agentsScope.themePickerOpen ? 471 : 516, listCol.implicitHeight + 14)
                         clip: true
 
                         Flickable {
@@ -1167,6 +1180,97 @@ Scope {
                         color: Swarm.lineSoft
                     }
 
+                    // ── Theme picker: inline strip above the footer, live preview on click ──
+                    Rectangle {
+                        visible: agentsScope.themePickerOpen
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 44
+                        color: Swarm.sunken
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 6
+
+                            Text {
+                                Layout.leftMargin: 4
+                                Layout.rightMargin: 4
+                                text: "Theme"
+                                font.family: Theme.fontSans
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                color: Swarm.textDim
+                            }
+
+                            Repeater {
+                                model: Swarm.themes
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    required property int index
+                                    readonly property bool current: Swarm.themeId === modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 28
+                                    radius: 6
+                                    color: current ? Swarm.raised : (chipM.containsMouse ? Swarm.base : "transparent")
+                                    border.width: 1
+                                    border.color: current ? Swarm.line : (chipM.containsMouse ? Swarm.lineSoft : "transparent")
+
+                                    Row {
+                                        anchors.centerIn: parent
+                                        spacing: 7
+
+                                        // Swatch: surface tone with the theme's accent as a center pip
+                                        Rectangle {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 12; height: 12; radius: 6
+                                            color: modelData.swatch
+                                            border.width: 1
+                                            border.color: Swarm.alpha(Swarm.text, 0.22)
+                                            Rectangle {
+                                                anchors.centerIn: parent
+                                                width: 6; height: 6; radius: 3
+                                                color: modelData.accent
+                                            }
+                                        }
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: modelData.label
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 12
+                                            font.weight: current ? Font.DemiBold : Font.Normal
+                                            color: current ? Swarm.text : (chipM.containsMouse ? Swarm.textSub : Swarm.textDim)
+                                        }
+                                        SwarmGlyph {
+                                            visible: current
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: "check"
+                                            size: 11
+                                            stroke: 1.7
+                                            color: Swarm.textSub
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: chipM
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: Swarm.setTheme(modelData.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: agentsScope.themePickerOpen
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: Swarm.lineSoft
+                    }
+
                     // ── Footer: keycap legend on a sunken strip ──
                     Rectangle {
                         Layout.fillWidth: true
@@ -1187,6 +1291,40 @@ Scope {
                             Hint { label: "C"; verb: "clear" }
 
                             Item { Layout.fillWidth: true }
+
+                            // Theme trigger: swatch dot + active theme label, toggles the picker
+                            Rectangle {
+                                Layout.preferredHeight: 20
+                                implicitWidth: themeTrigRow.implicitWidth + 12
+                                radius: 5
+                                color: (themeTrigM.containsMouse || agentsScope.themePickerOpen) ? Swarm.raised : "transparent"
+                                Row {
+                                    id: themeTrigRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 7; height: 7; radius: 4
+                                        color: Swarm.themeId === "classic" ? Swarm.textSub
+                                            : Swarm.themeId === "wallpaper" ? Theme.primary
+                                            : Swarm.attention
+                                    }
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Swarm.currentThemeLabel()
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 11
+                                        color: (themeTrigM.containsMouse || agentsScope.themePickerOpen) ? Swarm.textSub : Swarm.textFaint
+                                    }
+                                }
+                                MouseArea {
+                                    id: themeTrigM
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: agentsScope.themePickerOpen = !agentsScope.themePickerOpen
+                                }
+                            }
 
                             Row {
                                 spacing: 3
