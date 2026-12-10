@@ -1060,7 +1060,8 @@ Scope {
                                                 }
 
                                                 Text {
-                                                    Layout.preferredWidth: 30
+                                                    Layout.minimumWidth: 30
+                                                    Layout.preferredWidth: Math.max(30, implicitWidth)
                                                     horizontalAlignment: Text.AlignRight
                                                     text: model.age
                                                     font.family: Theme.fontMono

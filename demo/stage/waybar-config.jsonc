@@ -1,0 +1,32 @@
+// Demo Waybar for the headless stage. director.mjs wraps ../../waybar/module.jsonc
+// into $STAGE/agents-module.json and points "include" at it, so the pill is the
+// real Swarmbar module reading the demo fixture (SWARMBAR_FIXTURE).
+{
+  "layer": "top",
+  "position": "top",
+  "height": 40,
+  "spacing": 0,
+  "exclusive": false,
+  "include": ["__STAGE__/agents-module.json"],
+  "modules-left": ["custom/ws"],
+  "modules-center": ["custom/agents"],
+  "modules-right": ["custom/net", "custom/clock"],
+  "custom/ws": {
+    "exec": "cat __STAGE__/ws.json",
+    "return-type": "json",
+    "signal": 13,
+    "interval": "once",
+    "escape": false,
+    "format": "{}"
+  },
+  "custom/net": {
+    "exec": "echo '󰖩  󰕾 62%'",
+    "interval": "once",
+    "format": "{}"
+  },
+  "custom/clock": {
+    "exec": "echo 'Thu 10 Dec  14:07'",
+    "interval": "once",
+    "format": "{}"
+  }
+}

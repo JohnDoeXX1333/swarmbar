@@ -1,18 +1,21 @@
 #!/usr/bin/env node
-// Renders the Swarmbar showcase assets from demo/showcase.html + demo/fixture.json.
-// Every frame is synthetic (fixture data, dev@box, ~/code/...). Nothing is captured
-// from a real desktop.
+// Post-composites the real stage recording into the Swarmbar showcase assets.
 //
-//   node demo/render_showcase.mjs                 # mp4 + gif + stills
-//   node demo/render_showcase.mjs --only stills   # mp4 | gif | stills
-//   node demo/render_showcase.mjs --frames 3.5,9,13.6 --out /tmp/frames
+//   node demo/director.mjs record                     # stage.mkv + timeline.json in /tmp/swarmbar-capture
+//   node demo/render_showcase.mjs                     # assets/swarmbar-showcase.mp4 + assets/swarmbar-hero.gif
+//   node demo/render_showcase.mjs --only mp4|gif
+//   node demo/render_showcase.mjs --frames 0,8,15.5 --out /tmp/frames   # single composited frames
+//
+// demo/showcase.html adds only camera, cursor, keycaps, captions, end card and
+// the loop crossfade; every UI pixel is a recorded frame of the real Quickshell
+// overlays and Waybar.
 //
 // Needs: ffmpeg, a Chromium-family browser, and playwright-core resolvable from here
 // (npm i -D playwright-core, or PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core).
 // Browser: CHROME_PATH, else /home/opt/thorium-browser/thorium, else chromium.
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
-import { readFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -21,47 +24,34 @@ const root = resolve(here, "..");
 const assets = join(root, "assets");
 const require = createRequire(import.meta.url);
 
+const args = process.argv.slice(2);
+const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
+const only = arg("--only", "all");
+const CAP = resolve(arg("--capture", "/tmp/swarmbar-capture"));
+const WORK = resolve(arg("--work", "/tmp/swarmbar-post"));
+const FPS = 60;
+const DURATION = 38.0;
+
 function loadPlaywright() {
-  const tries = [process.env.PLAYWRIGHT_CORE, "playwright-core", "playwright"].filter(Boolean);
-  for (const t of tries) {
+  for (const t of [process.env.PLAYWRIGHT_CORE, "playwright-core", "playwright"].filter(Boolean)) {
     try { return require(t); } catch {}
   }
   console.error("playwright-core not found. npm i -D playwright-core, or set PLAYWRIGHT_CORE=/path/to/playwright-core");
   process.exit(1);
 }
+const findBrowser = () => [process.env.CHROME_PATH, "/home/opt/thorium-browser/thorium", "/usr/bin/chromium", "/usr/bin/google-chrome"].find(p => p && existsSync(p));
 
-function findBrowser() {
-  const c = [process.env.CHROME_PATH, "/home/opt/thorium-browser/thorium", "/usr/bin/chromium", "/usr/bin/google-chrome"];
-  return c.find(p => p && existsSync(p));
-}
+const timeline = JSON.parse(readFileSync(join(CAP, "timeline.json"), "utf8"));
+const mkv = join(CAP, "stage.mkv");
+const frameIndex = t => timeline.t0Frame + Math.round(t * FPS);
 
-const args = process.argv.slice(2);
-const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
-const only = arg("--only", "all");
-const FPS = Number(arg("--fps", 60));
-const DURATION = 24;
-
-const fixture = JSON.parse(readFileSync(join(here, "fixture.json"), "utf8"));
-const { chromium } = loadPlaywright();
-
-async function openPage(browser, dpr = 1, initOpts = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: dpr });
-  const page = await ctx.newPage();
-  await page.goto(pathToFileURL(join(here, "showcase.html")).href);
-  await page.evaluate(() => document.fonts.ready);
-  const fonts = await page.evaluate(() => ({
-    mono: document.fonts.check('14px "BlexMono Nerd Font"'),
-    sans: document.fonts.check('14px "Adwaita Sans"'),
-  }));
-  if (!fonts.mono || !fonts.sans) console.warn("warning: font missing", fonts);
-  await page.evaluate(([f, o]) => window.__init(f, o), [fixture, initOpts]);
-  await page.evaluate(() => document.fonts.ready);
-  return { ctx, page };
-}
-
-async function frameAt(page, t, opts) {
-  await page.evaluate(([tt, o]) => window.__setTime(tt, o || {}), [t, opts || null]);
-  return page.screenshot({ type: "png", animations: "disabled", caret: "hide" });
+// Decode recorded frames [start, start+count) to high quality 4:4:4 JPEGs
+function extract(start, count, dir) {
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const r = spawnSync("ffmpeg", ["-v", "error", "-ss", (start / FPS).toFixed(4), "-i", mkv, "-frames:v", String(count),
+    "-pix_fmt", "yuvj444p", "-q:v", "2", "-start_number", String(start), join(dir, "f%06d.jpg")]);
+  if (r.status !== 0) throw new Error("frame extract failed: " + r.stderr);
 }
 
 function ffmpeg(argv) {
@@ -70,18 +60,49 @@ function ffmpeg(argv) {
   return { stdin: p.stdin, done };
 }
 
-async function pipeFrames(page, times, stdin) {
+async function openPage(browser, opts) {
+  const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  await page.goto(pathToFileURL(join(here, "showcase.html")).href);
+  await page.evaluate(() => document.fonts.ready);
+  const fonts = await page.evaluate(() => ({ mono: document.fonts.check('14px "BlexMono Nerd Font"'), sans: document.fonts.check('14px "Adwaita Sans"') }));
+  if (!fonts.mono || !fonts.sans) console.warn("warning: font missing", fonts);
+  await page.evaluate(([tl, o]) => window.__setup(tl, o), [timeline, opts]);
+  return { ctx, page };
+}
+
+// Render composited frames for a sorted list of times, extracting source frames in chunks
+async function renderTimes(page, times, onFrame) {
+  const CHUNK = 240;
   let i = 0;
-  for (const t of times) {
-    const buf = await frameAt(page, t);
-    if (!stdin.write(buf)) await new Promise(r => stdin.once("drain", r));
-    if (++i % 120 === 0) process.stdout.write(`  ${i}/${times.length}\n`);
+  while (i < times.length) {
+    const first = frameIndex(times[i]);
+    let j = i;
+    while (j < times.length && frameIndex(times[j]) < first + CHUNK) j++;
+    const last = frameIndex(times[j - 1]);
+    const dir = join(WORK, "chunk");
+    extract(first, last - first + 1, dir);
+    for (let n = i; n < j; n++) {
+      const src = pathToFileURL(join(dir, `f${String(frameIndex(times[n])).padStart(6, "0")}.jpg`)).href;
+      await page.evaluate(([t, s]) => window.__frame(t, s), [times[n], src]);
+      await onFrame(await page.screenshot({ type: "png" }), times[n]);
+    }
+    process.stdout.write(`  ${j}/${times.length}\n`);
+    i = j;
   }
-  stdin.end();
+}
+
+async function loopFrame(browser, captions) {
+  const { ctx, page } = await openPage(browser, { captions });
+  const out = join(WORK, `loop-${captions ? "cap" : "nocap"}.png`);
+  await renderTimes(page, [0], buf => writeFileSync(out, buf));
+  await ctx.close();
+  return pathToFileURL(out).href;
 }
 
 async function renderMp4(browser) {
-  const { ctx, page } = await openPage(browser, 1);
+  const loopSrc = await loopFrame(browser, true);
+  const { ctx, page } = await openPage(browser, { captions: true, loopSrc });
   const n = Math.round(DURATION * FPS);
   const times = Array.from({ length: n }, (_, i) => i / FPS);
   const out = join(assets, "swarmbar-showcase.mp4");
@@ -89,92 +110,101 @@ async function renderMp4(browser) {
   const ff = ffmpeg([
     "-f", "image2pipe", "-framerate", String(FPS), "-c:v", "png", "-i", "-",
     "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p",
-    "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-tune", "animation",
+    "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-tune", "animation",
     "-profile:v", "high", "-level", "4.2", "-g", String(FPS * 2),
     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-    // PNG input carries an sRGB transfer tag; force BT.709 VUI so players don't gamma-shift.
     "-bsf:v", "h264_metadata=transfer_characteristics=1:colour_primaries=1:matrix_coefficients=1",
     "-movflags", "+faststart", "-an", out,
   ]);
-  await pipeFrames(page, times, ff.stdin);
+  await renderTimes(page, times, async buf => { if (!ff.stdin.write(buf)) await new Promise(r => ff.stdin.once("drain", r)); });
+  ff.stdin.end();
   await ff.done;
   await ctx.close();
+  // The PNG input carries an sRGB transfer tag that survives the encode; remux so
+  // the container and the stream both say BT.709 and players don't gamma-shift.
+  const tagged = join(WORK, "tagged.mp4");
+  const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", out, "-c", "copy",
+    "-bsf:v", "h264_metadata=transfer_characteristics=1:colour_primaries=1:matrix_coefficients=1",
+    "-color_trc", "bt709", "-color_primaries", "bt709", "-colorspace", "bt709", "-movflags", "+faststart", tagged]);
+  if (r.status !== 0) throw new Error("remux failed: " + r.stderr);
+  copyFileSync(tagged, out);
+  rmSync(tagged);
 }
 
+// Highlight reel: drawer + jump, toast Jump, theme flips. Captions off, 960 px, 15 fps, < 5 MB.
 async function renderGif(browser) {
-  // Signature loop: Super+B -> drawer -> press 1 -> prompt, then the nudge toast -> Jump.
-  const { ctx, page } = await openPage(browser, 1);
-  // Grain dithers the MP4 gradients but bloats GIF LZW; palette dithering covers it here.
-  await page.evaluate(() => { document.getElementById("grain").style.display = "none"; });
-  const gfps = 15;
-  const spans = [[5.0, 14.2], [19.4, 21.6]];
-  const times = spans.flatMap(([a, b]) => Array.from({ length: Math.round((b - a) * gfps) }, (_, i) => a + i / gfps));
-  const out = join(assets, "swarmbar-hero.gif");
-  console.log(`gif: ${times.length} frames @ ${gfps}fps -> ${out}`);
-  const ff = ffmpeg([
-    "-f", "image2pipe", "-framerate", String(gfps), "-c:v", "png", "-i", "-",
-    "-filter_complex",
-    "scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle",
-    "-loop", "0", out,
-  ]);
-  await pipeFrames(page, times, ff.stdin);
-  await ff.done;
-  await ctx.close();
-}
-
-async function renderStills(browser) {
-  // 2x device pixels. Clips are in CSS px (world coordinates, identity camera).
-  const { ctx, page } = await openPage(browser, 2);
-  const id = { fx: 960, fy: 540, sx: 960, sy: 540, k: 1 };
-  const A = await page.evaluate(() => {
-    const r = s => { const b = document.querySelector(s).getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; };
-    return { drawer: r("#drawer"), waybar: r("#waybar"), center: r("#waybar .center"), toast: r("#toast") };
-  });
-  const shots = [
-    { name: "drawer.png", opts: { camera: id, ws: 1, drawer: true, still: true },
-      clip: { x: 280, y: 0, width: 1360, height: Math.ceil(A.drawer.y + A.drawer.h + 150) } },
-    { name: "waybar-pill.png", opts: { camera: id, ws: 1, drawer: false, still: true },
-      clip: { x: Math.floor(A.center.x - 120), y: 0, width: Math.ceil(A.center.w + 240), height: 46 } },
-    { name: "toast.png", opts: { camera: id, ws: 1, drawer: false, still: true, toast: "hover", cursor: true },
-      clip: { x: Math.floor(A.toast.x - 24), y: Math.floor(A.toast.y - 24), width: Math.ceil(A.toast.w + 24 + 12), height: Math.ceil(A.toast.h + 24 + 12) } },
+  const tries = [
+    { fps: 15, colors: 96, width: 960, spans: [[5.6, 12.4], [20.4, 23.6], [26.4, 30.6]] },
+    { fps: 12, colors: 96, width: 960, spans: [[5.6, 12.4], [20.4, 23.6], [26.4, 30.6]] },
+    { fps: 12, colors: 80, width: 960, spans: [[5.6, 12.4], [20.4, 23.6], [26.4, 30.6]] },
+    { fps: 12, colors: 80, width: 880, spans: [[5.6, 12.4], [20.4, 23.6], [26.4, 30.6]] },
+    { fps: 12, colors: 80, width: 880, spans: [[5.6, 12.4], [20.4, 23.6], [26.4, 29.4]] },
   ];
-  for (const s of shots) {
-    await page.evaluate(o => window.__setTime(10, o), s.opts);
-    const out = join(assets, s.name);
-    await page.screenshot({ path: out, clip: s.clip, type: "png" });
-    console.log(`still: ${out}`);
-  }
+  const { ctx, page } = await openPage(browser, { captions: false });
+  const dir = join(WORK, "gif");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  // Render the 15 fps frames once; lower rates reuse a subset
+  const base = tries[0];
+  const times = base.spans.flatMap(([a, b]) => Array.from({ length: Math.round((b - a) * base.fps) }, (_, i) => +(a + i / base.fps).toFixed(4)));
+  const files = new Map();
+  let k = 0;
+  await renderTimes(page, times, async (buf, t) => {
+    const f = join(dir, `g${String(k++).padStart(4, "0")}.png`);
+    writeFileSync(f, buf);
+    files.set(t, f);
+  });
   await ctx.close();
+  const out = join(assets, "swarmbar-hero.gif");
+  for (const tr of tries) {
+    const ts = tr.spans.flatMap(([a, b]) => Array.from({ length: Math.round((b - a) * tr.fps) }, (_, i) => a + i / tr.fps));
+    const list = ts.map(t => {
+      let best = null, bd = 1e9;
+      for (const [tt, f] of files) { const d = Math.abs(tt - t); if (d < bd) { bd = d; best = f; } }
+      return best;
+    });
+    const listFile = join(dir, "list.txt");
+    writeFileSync(listFile, list.map(f => `file '${f}'\nduration ${(1 / tr.fps).toFixed(5)}`).join("\n") + `\nfile '${list[list.length - 1]}'\n`);
+    const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listFile, "-filter_complex",
+      `fps=${tr.fps},scale=${tr.width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=${tr.colors}:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle`,
+      "-loop", "0", out]);
+    if (r.status !== 0) throw new Error("gif encode failed: " + r.stderr);
+    const mb = statSync(out).size / 1048576;
+    console.log(`gif: ${tr.fps}fps ${tr.colors} colors ${tr.width}px -> ${mb.toFixed(2)} MB`);
+    if (mb < 5) return;
+  }
+  throw new Error("gif stays above 5 MB at every step");
 }
 
 async function renderFrames(browser, list, dir) {
   mkdirSync(dir, { recursive: true });
-  const { ctx, page } = await openPage(browser, 1);
-  for (const t of list) {
-    const buf = await frameAt(page, t);
+  const loopSrc = await loopFrame(browser, true);
+  const { ctx, page } = await openPage(browser, { captions: !args.includes("--no-captions"), loopSrc });
+  await renderTimes(page, list.slice().sort((a, b) => a - b), async (buf, t) => {
     const p = join(dir, `t${t.toFixed(2).padStart(5, "0")}.png`);
-    (await import("node:fs")).writeFileSync(p, buf);
+    writeFileSync(p, buf);
     console.log(p);
-  }
+  });
   await ctx.close();
 }
 
-const exe = findBrowser();
-const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ["--force-color-profile=srgb", "--font-render-hinting=none", "--hide-scrollbars"] });
+const { chromium } = loadPlaywright();
+const browser = await chromium.launch({ executablePath: findBrowser(), headless: true, args: ["--force-color-profile=srgb", "--font-render-hinting=none", "--hide-scrollbars"] });
 try {
   mkdirSync(assets, { recursive: true });
+  mkdirSync(WORK, { recursive: true });
   const frames = arg("--frames");
   if (frames) {
-    await renderFrames(browser, frames.split(",").map(Number), arg("--out", join(here, "frames")));
+    await renderFrames(browser, frames.split(",").map(Number), arg("--out", join(WORK, "frames")));
   } else {
-    if (only === "all" || only === "stills") await renderStills(browser);
     if (only === "all" || only === "mp4") await renderMp4(browser);
     if (only === "all" || only === "gif") await renderGif(browser);
-    for (const f of ["swarmbar-showcase.mp4", "swarmbar-hero.gif", "drawer.png", "waybar-pill.png", "toast.png"]) {
+    for (const f of ["swarmbar-showcase.mp4", "swarmbar-hero.gif"]) {
       const p = join(assets, f);
       if (existsSync(p)) console.log(`${f}  ${(statSync(p).size / 1024).toFixed(0)} KB`);
     }
   }
 } finally {
   await browser.close();
+  rmSync(join(WORK, "chunk"), { recursive: true, force: true });
 }

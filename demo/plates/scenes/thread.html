@@ -1,0 +1,72 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>billing-svc · Why is the invoice off by 1 cent</title>
+<style>
+:root{--bg:#1a1916;--side:#151412;--panel:#211f1c;--raised:#2a2824;--line:#34312c;--text:#ece7dc;--sub:#c2bcb0;--dim:#958f83;--faint:#6f6a61;--amber:#ffb02e;--green:#6dd492;--red:#ff7a68;--blue:#82b1ff;--vio:#c3a6ff}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.55 "Adwaita Sans",sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden}
+.app{display:grid;grid-template-columns:286px 1fr;height:100vh}
+.side{background:var(--side);border-right:1px solid var(--line);padding:18px 14px;display:flex;flex-direction:column;gap:4px}
+.ws{display:flex;align-items:center;gap:10px;padding:4px 8px 16px;color:var(--sub);font-weight:600;font-size:14px}
+.dot{width:22px;height:22px;border-radius:6px;background:var(--raised);border:1px solid var(--line);display:grid;place-items:center;font:12px "BlexMono Nerd Font";color:var(--dim)}
+.grp{font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);padding:14px 8px 6px;font-weight:600}
+.th{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:8px;color:var(--sub);font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.th.on{background:var(--raised);color:var(--text)}
+.st{flex:none;width:7px;height:7px;border-radius:4px;background:var(--faint)}
+.st.run{background:var(--blue)}.st.ok{background:var(--green)}.st.wait{background:var(--amber)}
+.main{display:flex;flex-direction:column;min-width:0}
+.top{height:56px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;padding:0 28px}
+.top h1{font-size:15.5px;margin:0;font-weight:600}.chip{font:12px "BlexMono Nerd Font";color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 8px}
+.chip.run{color:var(--blue);border-color:#3a4660}
+.feed{flex:1;overflow:hidden;padding:26px 0 0}
+.col{max-width:900px;margin:0 auto;padding:0 32px;display:flex;flex-direction:column;gap:18px}
+.user{align-self:flex-end;background:var(--raised);border:1px solid var(--line);border-radius:14px 14px 4px 14px;padding:11px 16px;max-width:620px}
+.who{font-size:12px;color:var(--faint);margin-bottom:4px;font-weight:600;letter-spacing:.02em}
+.asst p{margin:0 0 10px;color:var(--sub)}.asst b{color:var(--text);font-weight:600}
+code{font:13.5px "BlexMono Nerd Font";color:var(--text);background:var(--raised);border-radius:5px;padding:1px 6px}
+.tool{display:flex;align-items:center;gap:10px;font:13px "BlexMono Nerd Font";color:var(--dim);padding:8px 12px;border:1px solid var(--line);border-radius:9px;background:var(--panel)}
+.tool .ok{color:var(--green)}.tool .run{color:var(--blue)}
+.diff{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#171613}
+.diff .hd{display:flex;justify-content:space-between;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);font:12.5px "BlexMono Nerd Font";color:var(--sub)}
+.diff pre{margin:0;padding:10px 0;font:13.5px/1.6 "BlexMono Nerd Font";color:var(--sub)}
+.diff pre span{display:block;padding:0 14px}.a{background:rgba(109,212,146,.10);color:#a6eabd}.r{background:rgba(255,122,104,.10);color:#ffb3a6}.n{color:var(--faint)}
+.tbl{border-collapse:collapse;font:13.5px "BlexMono Nerd Font";width:100%}.tbl td,.tbl th{padding:6px 12px;border-bottom:1px solid var(--line);text-align:right}.tbl th{color:var(--faint);font-weight:500}.tbl td:first-child,.tbl th:first-child{text-align:left;color:var(--sub)}
+.bad{color:var(--red)}.good{color:var(--green)}
+.sub{display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid #3a4660;border-radius:10px;background:rgba(130,177,255,.06);color:var(--sub);font-size:14px}
+.spin{width:12px;height:12px;border-radius:50%;border:2px solid #3a4660;border-top-color:var(--blue)}
+.composer{margin:14px auto 70px;max-width:900px;width:calc(100% - 64px);border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:13px 16px;color:var(--faint);display:flex;justify-content:space-between}
+</style></head><body><div class="app">
+<aside class="side">
+ <div class="ws"><div class="dot">~</div>~/code</div>
+ <div class="grp">billing-svc</div>
+ <div class="th on"><span class="st run"></span>Why is the invoice off by 1 cent</div>
+ <div class="th"><span class="st ok"></span>Add retry to webhook handler</div>
+ <div class="th"><span class="st"></span>Invoice PDF footer overlaps totals</div>
+ <div class="th"><span class="st"></span>Round invoice tax per line item</div>
+ <div class="th"><span class="st"></span>Stripe webhook signature check</div>
+ <div class="th"><span class="st"></span>Dedupe refund events</div>
+ <div class="grp">checkout-api</div>
+ <div class="th"><span class="st wait"></span>Fix flaky checkout test</div>
+ <div class="th"><span class="st"></span>Cart total ignores coupon order</div>
+ <div class="th"><span class="st"></span>Add idempotency key to POST /orders</div>
+ <div class="grp">docs</div>
+ <div class="th"><span class="st ok"></span>Delete the TODO from 2023</div>
+ <div class="th"><span class="st"></span>Document the retry policy</div>
+</aside>
+<main class="main">
+ <div class="top"><h1>Why is the invoice off by 1 cent</h1><span class="chip">billing-svc</span><span class="chip run">running · 3m</span></div>
+ <div class="feed"><div class="col">
+  <div class="user"><div class="who">dev@box</div>Customer invoice INV-20931 shows 1 239,47 € but the order total is 1 239,48 €. Why is the invoice off by 1 cent?</div>
+  <div class="asst">
+   <div class="tool"><span class="ok">✓</span> grep -rn "toFixed\|round" src/invoices src/orders</div>
+  </div>
+  <div class="asst">
+   <p><b>The invoice rounds tax once on the total, the order rounds per line.</b> With 7 lines at 19% VAT the two methods drift by up to a cent.</p>
+   <table class="tbl"><tr><th>method</th><th>net</th><th>vat</th><th>gross</th></tr>
+    <tr><td>order (per line)</td><td>1 041,58</td><td>197,90</td><td class="good">1 239,48</td></tr>
+    <tr><td>invoice (on total)</td><td>1 041,58</td><td>197,89</td><td class="bad">1 239,47</td></tr></table>
+  </div>
+  <div class="diff"><div class="hd"><span>src/invoices/totals.ts</span><span><span class="good">+4</span> <span class="bad">-2</span></span></div><pre>
+<span class="n">  18  export function invoiceTotals(lines: Line[]) {</span><span class="r">- 19    const net = sum(lines.map(l =&gt; l.net))</span><span class="r">- 20    const vat = round2(net * VAT_RATE)</span><span class="a">+ 19    const vat = sum(lines.map(l =&gt; round2(l.net * VAT_RATE)))</span><span class="a">+ 20    const net = sum(lines.map(l =&gt; l.net))</span><span class="a">+ 21    // same rounding as orders/finalize.ts, see #412</span><span class="a">+ 22    return { net, vat, gross: round2(net + vat) }</span><span class="n">  23  }</span></pre></div>
+  <div class="sub"><div class="spin"></div>Subagent is checking the 1 873 invoices issued since March for the same drift</div>
+ </div></div>
+ <div class="composer"><span>Reply, or press / for commands</span><span>⏎ send</span></div>
+</main></div></body></html>

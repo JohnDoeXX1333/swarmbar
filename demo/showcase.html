@@ -2,982 +2,236 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Swarmbar showcase scene</title>
+<title>Swarmbar showcase compositor</title>
 <!--
-  Deterministic, frame-driven showcase scene. Every pixel is synthetic:
-  agents come from demo/fixture.json (injected by render_showcase.mjs via
-  window.__init(fixture)), user dev@box, paths under ~/code/.
-  Drive it with window.__setTime(seconds). No CSS transitions or animations
-  run on their own, so any t renders the same frame every time.
+  Thin post-compositor over the real stage recording (demo/director.mjs).
+  Every UI pixel comes from the recorded frames: the real Quickshell drawer and
+  toasts, the real Waybar pill and the real Hyprland workspace plates. This page
+  only adds the camera (zoom and pan), a drawn cursor with a click ripple,
+  keycap flashes, captions, the end card and the loop crossfade.
 
-  Geometry and colours of the drawer, the toast and the Waybar pill mirror
-  quickshell/AgentsOverlay.qml, quickshell/NotificationsOverlay.qml and
-  waybar/style.css (Qt pixelSize == CSS px, letterSpacing in px).
+  render_showcase.mjs drives it frame by frame:
+    window.__setup(timeline, opts)       timeline.json from director.mjs
+    await window.__frame(t, src)         t in seconds, src = stage frame image
+  Nothing animates on its own, so any t renders the same pixels every time.
 -->
 <style>
-  :root {
-    --mono: "BlexMono Nerd Font", "BlexMono Nerd Font Mono", monospace;
-    --icon: "BlexMono Nerd Font Propo", "BlexMono Nerd Font", monospace;
-    --sans: "Adwaita Sans", "Inter", sans-serif;
-    --primary: #00d9f8;
-    --amber: #fbbf24;
-    --sky: #60a5fa;
-    --emerald: #6ee7b7;
-    --teal: #5eead4;
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: #07090d; overflow: hidden; }
+  :root { --sans: "Adwaita Sans", sans-serif; --mono: "BlexMono Nerd Font", monospace; }
+  html, body { margin: 0; background: #0d0c0b; overflow: hidden; }
   body { width: 1920px; height: 1080px; font-family: var(--sans); -webkit-font-smoothing: antialiased; }
-  #viewport { position: relative; width: 1920px; height: 1080px; overflow: hidden; background: #07090d; }
-  #camera { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
-  #world { position: absolute; inset: 0; overflow: hidden; }
+  #view { position: absolute; inset: 0; overflow: hidden; }
+  #cam { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
+  #frame { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; display: block; }
+  #cursor { position: absolute; left: 0; top: 0; width: 26px; height: 26px; transform-origin: 0 0; opacity: 0; }
+  #ripple { position: absolute; left: 0; top: 0; border-radius: 50%; border: 2px solid rgba(255, 244, 220, 0.9); opacity: 0; }
 
-  /* ── Wallpaper ─────────────────────────────────────────────── */
-  #wallpaper {
-    position: absolute; inset: 0;
-    background:
-      radial-gradient(1200px 700px at 12% 18%, rgba(0, 170, 200, 0.22), transparent 60%),
-      radial-gradient(1100px 800px at 88% 82%, rgba(120, 80, 220, 0.22), transparent 62%),
-      radial-gradient(900px 600px at 70% 10%, rgba(40, 90, 200, 0.16), transparent 60%),
-      linear-gradient(160deg, #0b1020 0%, #0a0d17 55%, #0d0b18 100%);
+  #caption {
+    position: absolute; left: 64px; bottom: 60px;
+    font: 600 30px/1 var(--sans); color: #f4f1ea; letter-spacing: -0.2px;
+    padding: 14px 20px; border-radius: 12px;
+    background: rgba(18, 17, 15, 0.78); border: 1px solid rgba(255, 255, 255, 0.07);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    opacity: 0; white-space: nowrap;
   }
-
-  /* ── Workspaces + Hyprland windows ─────────────────────────── */
-  #workspaces { position: absolute; inset: 0; }
-  .ws { position: absolute; inset: 0; will-change: auto; }
-  .win {
-    position: absolute; border-radius: 10px; overflow: hidden;
-    background: rgba(14, 17, 24, 0.965);
-    border: 2px solid #262c3b;
-  }
-  .win.active {
-    border: 2px solid transparent;
-    background:
-      linear-gradient(rgba(14, 17, 24, 0.975), rgba(14, 17, 24, 0.975)) padding-box,
-      linear-gradient(135deg, #00d9f8, #7c6cf0 60%, #c084fc) border-box;
-  }
-  .term {
-    position: absolute; inset: 0; padding: 16px 20px;
-    font-family: var(--mono); font-size: 15px; line-height: 1.5; color: #c9d1e3;
-    white-space: pre; overflow: hidden;
-  }
-  .term .p-user { color: #6ee7b7; } .term .p-path { color: #60a5fa; } .term .p-arrow { color: #c084fc; }
-  .term .dim { color: #6b7488; } .term .mut { color: #9aa7c0; } .term .ok { color: #6ee7b7; }
-  .term .bad { color: #f87171; } .term .warn { color: #fbbf24; } .term .acc { color: #f5a97f; }
-  .term .wht { color: #ffffff; } .term .sky { color: #60a5fa; } .term .vio { color: #c084fc; }
-  .term .add { color: #6ee7b7; } .term .del { color: #f87171; }
-
-  /* Claude Code style permission card (synthetic) */
-  .cc-box { display: inline-block; border: 1px solid #f5a97f; border-radius: 8px; padding: 10px 16px; white-space: pre; line-height: 1.5; }
-  .cc-perm { border: 1px solid #fbbf24; border-radius: 8px; padding: 12px 18px; margin-top: 6px; white-space: pre; line-height: 1.55; background: rgba(251, 191, 36, 0.045); }
-  .cc-sel { color: #ffffff; background: rgba(251, 191, 36, 0.14); border-radius: 4px; }
-
-  /* nvim */
-  .nvim { position: absolute; inset: 0; font-family: var(--mono); font-size: 15px; line-height: 1.5; color: #c9d1e3; }
-  .nvim .tabs { height: 30px; background: #0b0e14; display: flex; align-items: center; gap: 2px; padding: 0 8px; font-size: 13px; color: #6b7488; }
-  .nvim .tabs .tab { padding: 3px 12px; border-radius: 6px 6px 0 0; }
-  .nvim .tabs .tab.on { color: #e6ecf7; background: #151a24; }
-  .nvim .code { position: absolute; top: 30px; left: 0; right: 0; bottom: 26px; padding: 8px 0; white-space: pre; overflow: hidden; }
-  .nvim .ln { display: inline-block; width: 52px; text-align: right; padding-right: 16px; color: #3f475b; }
-  .nvim .ln.cur { color: #fbbf24; }
-  .nvim .row.cur { background: rgba(255, 255, 255, 0.035); }
-  .nvim .status { position: absolute; left: 0; right: 0; bottom: 0; height: 26px; display: flex; align-items: center; font-size: 13px; background: #0b0e14; color: #9aa7c0; }
-  .nvim .status .mode { background: #60a5fa; color: #0b0e14; font-weight: 700; padding: 0 12px; height: 26px; line-height: 26px; }
-  .nvim .status .seg { padding: 0 12px; }
-  .nvim .status .sp { flex: 1; }
-  .tk-kw { color: #c084fc; } .tk-str { color: #a6e3a1; } .tk-com { color: #5c6680; font-style: italic; }
-  .tk-num { color: #fab387; } .tk-fn { color: #60a5fa; } .tk-ty { color: #f9e2af; } .tk-pun { color: #8f9cb6; }
-  .cursor-blk { background: #e6ecf7; color: #0b0e14; }
-
-  /* T3-style chat client (synthetic) */
-  .t3 { position: absolute; inset: 0; display: flex; font-family: var(--sans); color: #dfe6f3; }
-  .t3 .side { width: 300px; background: #0c0f15; border-right: 1px solid #1e2431; padding: 18px 14px; }
-  .t3 .brand { font-weight: 700; font-size: 15px; color: #fff; display: flex; align-items: center; gap: 8px; margin-bottom: 18px; }
-  .t3 .brand .lg { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg, #60a5fa, #c084fc); }
-  .t3 .newbtn { border: 1px solid #262c3b; border-radius: 8px; padding: 8px 12px; font-size: 13px; color: #aeb9ce; margin-bottom: 18px; }
-  .t3 .proj { font-family: var(--mono); font-size: 11px; letter-spacing: 0.9px; color: #8f9cb6; font-weight: 700; margin: 14px 6px 6px; }
-  .t3 .th { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; font-size: 13.5px; color: #aeb9ce; }
-  .t3 .th.on { background: #1d2333; color: #fff; box-shadow: inset 0 0 0 1px #3c445c; }
-  .t3 .th .d { width: 7px; height: 7px; border-radius: 4px; flex: none; }
-  .t3 .th .ag { margin-left: auto; font-family: var(--mono); font-size: 11px; color: #6b7488; }
-  .t3 .main { flex: 1; display: flex; flex-direction: column; background: #10141c; }
-  .t3 .bar { height: 58px; border-bottom: 1px solid #1e2431; display: flex; align-items: center; padding: 0 28px; gap: 12px; }
-  .t3 .bar .tt { font-size: 17px; font-weight: 600; color: #fff; }
-  .t3 .bar .chip { font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 5px; background: #1b2a44; color: #60a5fa; font-weight: 700; }
-  .t3 .bar .pj { font-family: var(--mono); font-size: 12px; color: #8f9cb6; margin-left: auto; }
-  .t3 .msgs { flex: 1; padding: 26px 380px 26px 80px; display: flex; flex-direction: column; gap: 18px; overflow: hidden; }
-  .t3 .u { align-self: flex-end; max-width: 640px; background: #1d2333; border: 1px solid #2c3345; border-radius: 14px; padding: 12px 16px; font-size: 15px; line-height: 1.5; }
-  .t3 .a { max-width: 860px; font-size: 15px; line-height: 1.6; color: #d4dbea; }
-  .t3 .a code, .t3 .u code { font-family: var(--mono); font-size: 13.5px; background: #1a1f2c; padding: 1px 6px; border-radius: 4px; color: #f9e2af; }
-  .t3 .tool { font-family: var(--mono); font-size: 13px; color: #8f9cb6; border-left: 2px solid #2c3345; padding: 2px 0 2px 12px; line-height: 1.7; }
-  .t3 .diff { font-family: var(--mono); font-size: 13.5px; background: #0b0e14; border: 1px solid #1e2431; border-radius: 10px; padding: 12px 16px; white-space: pre; line-height: 1.6; }
-  .t3 .working { font-family: var(--mono); font-size: 13px; color: #60a5fa; display: flex; align-items: center; gap: 10px; }
-  .t3 .working .sp { width: 8px; height: 8px; border-radius: 4px; background: #60a5fa; }
-  .t3 .composer { margin: 0 80px 26px; border: 1px solid #2c3345; border-radius: 14px; background: #141924; padding: 14px 16px; color: #6b7488; font-size: 14px; display: flex; }
-  .t3 .composer .m { margin-left: auto; font-family: var(--mono); font-size: 12px; color: #8f9cb6; }
-
-  /* ── Waybar ────────────────────────────────────────────────── */
-  #waybar {
-    position: absolute; left: 10px; right: 10px; top: 5px; height: 34px; border-radius: 11px;
-    background: rgba(13, 16, 23, 0.88); border: 1px solid rgba(205, 214, 244, 0.07);
-    font-family: var(--icon); font-size: 14px; color: #cdd6f4;
-  }
-  #waybar .left { position: absolute; left: 8px; top: 0; bottom: 0; display: flex; align-items: center; gap: 4px; }
-  #waybar .wsb { height: 22px; min-width: 26px; padding: 0 7px; border-radius: 7px; display: flex; align-items: center; justify-content: center; color: #7f849c; font-size: 13px; font-weight: 600; }
-  #waybar .wsb.on { background: rgba(0, 217, 248, 0.16); color: #ffffff; min-width: 38px; box-shadow: inset 0 0 0 1px rgba(0, 217, 248, 0.35); }
-  #waybar .center { position: absolute; left: 50%; top: 0; bottom: 0; transform: translateX(-50%); display: flex; align-items: center; }
-  #waybar .clock { padding: 0 10px; font-weight: 600; color: #cdd6f4; position: relative; height: 34px; overflow: hidden; display: flex; align-items: center; }
-  #waybar .clock .mm { display: inline-block; position: relative; width: 2ch; height: 20px; overflow: hidden; vertical-align: middle; }
-  #waybar .clock .mm span { position: absolute; left: 0; top: 0; line-height: 20px; }
-  /* waybar/style.css #custom-agents */
-  #agents { position: relative; height: 34px; display: flex; align-items: center; padding: 0 8px; font-weight: 600; border-left: 1px solid rgba(205, 214, 244, 0.08); }
-  #agents .state { display: block; line-height: 34px; white-space: pre; }
-  #agents .state.b { position: absolute; left: 8px; top: 0; bottom: 0; }
-  #agents.waiting, #agents .waiting { color: #fbbf24; font-weight: 700; }
-  #agents .working-done { color: #5eead4; font-weight: 600; }
-  #agents .seg { position: relative; display: inline-block; border-radius: 5px; }
-  #agents .hl { position: absolute; left: -4px; right: -4px; top: -2px; bottom: -2px; border-radius: 6px; opacity: 0; }
-  #waybar .right { position: absolute; right: 12px; top: 0; bottom: 0; display: flex; align-items: center; gap: 16px; color: #a6adc8; font-size: 13px; }
-
-  /* ── Swarmbar drawer: quickshell/AgentsOverlay.qml ─────────── */
-  #drawer {
-    position: absolute; top: 46px; left: 724px; width: 472px;
-    border-radius: 15px; background: rgba(29, 33, 44, 0.969); border: 1px solid #3c445c;
-    padding: 14px; opacity: 0;
-  }
-  #drawer .hair { position: absolute; top: -1px; left: 20px; right: 20px; height: 1px; background: linear-gradient(90deg, transparent, rgba(0, 217, 248, 0.55), transparent); }
-  #drawer .col { display: flex; flex-direction: column; gap: 10px; }
-  .hdr { display: flex; align-items: center; gap: 8px; margin: 0 2px; }
-  .hdr .ttl { font-family: var(--sans); font-size: 14px; font-weight: 600; color: #fff; }
-  .hdr .badge { height: 20px; padding: 0 6px; border-radius: 5px; background: #3a2e1a; border: 1px solid #6b5022; font-family: var(--mono); font-size: 10px; font-weight: 700; color: #fbbf24; display: flex; align-items: center; }
-  .hdr .fill { flex: 1; }
-  .hdr .clear { height: 24px; padding: 0 7px; border-radius: 6px; font-size: 11px; font-weight: 500; color: #b4bfd4; display: flex; align-items: center; }
-  .hdr .x { width: 24px; height: 24px; border-radius: 6px; font-size: 15px; color: #aeb8cc; display: flex; align-items: center; justify-content: center; }
-  .tabs { display: flex; gap: 4px; }
-  .tabs .t { height: 26px; padding: 0 8px; border-radius: 7px; border: 1px solid transparent; display: flex; align-items: center; gap: 5px; }
-  .tabs .t.on { background: #2d3448; border-color: #4a5572; }
-  .tabs .t .l { font-size: 11px; font-weight: 500; color: #9aa7c0; }
-  .tabs .t.on .l { font-weight: 600; color: #fff; }
-  .tabs .t .n { font-family: var(--mono); font-size: 10px; font-weight: 700; color: #7e8aa3; }
-  .divider { height: 1px; background: #2c3345; }
-  .list { position: relative; padding-bottom: 12px; }
-  .listcol { display: flex; flex-direction: column; gap: 2px; }
-  .dlg { display: flex; flex-direction: column; gap: 2px; position: relative; }
-  .sech { margin: 9px 0 2px 8px; font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: 0.9px; color: #8f9cb6; }
-  .sech.first { margin-top: 2px; }
-  .sech.urg { color: #fbbf24; }
-  .row { position: relative; height: 46px; border-radius: 9px; border: 1px solid transparent; display: flex; align-items: center; padding: 0 8px 0 10px; gap: 10px; overflow: hidden; }
-  .row.sel { background: #2b3244; border-color: rgba(0, 217, 248, 0.35); }
-  .row .dotbox { width: 10px; height: 10px; display: flex; align-items: center; justify-content: center; flex: none; }
-  .row .dot { width: 7px; height: 7px; border-radius: 4px; }
-  .row .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-  .row .title { font-size: 13px; font-weight: 500; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .row .meta { font-size: 11px; color: #aeb9ce; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .row .meta.w { color: #f3d18a; }
-  .row .wsp { width: 42px; height: 20px; border-radius: 5px; background: #252b3b; flex: none; font-family: var(--mono); font-size: 10px; color: #cfd7e8; display: flex; align-items: center; justify-content: center; }
-  .row.sel .wsp { background: #374058; color: #fff; }
-  .row .age { width: 40px; text-align: right; font-family: var(--mono); font-size: 10px; color: #9aa7c0; flex: none; }
-  .row .kc { width: 22px; height: 22px; flex: none; display: flex; align-items: center; justify-content: center; }
-  .row .kc span { width: 19px; height: 19px; border-radius: 4px; background: #242938; border: 1px solid #333b4f; font-family: var(--mono); font-size: 10px; font-weight: 500; color: #9aa7c0; display: flex; align-items: center; justify-content: center; }
-  .row.sel .kc span { background: #3b455e; border-color: #586588; color: #fff; }
-  .row .kc span.press { background: #00d9f8; border-color: #7befff; color: #0b0e14; font-weight: 700; }
-  .sweep { position: absolute; left: 0; right: 0; border-radius: 9px; pointer-events: none; opacity: 0; overflow: hidden; }
-  .sweep i { position: absolute; top: 0; bottom: 0; width: 46%; }
-  .idle { margin-top: 8px; height: 28px; border-radius: 7px; display: flex; align-items: center; padding: 0 8px; font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: 0.9px; color: #8f9cb6; }
-  .foot { display: flex; margin: 0 4px; font-family: var(--mono); font-size: 10px; color: #8f9cb6; }
-  .foot .fill { flex: 1; }
-
-  /* ── Toast: quickshell/NotificationsOverlay.qml ────────────── */
-  #toast { position: absolute; right: 16px; bottom: 16px; width: 360px; opacity: 0; }
-  #toast .card {
-    position: relative; border-radius: 12px; overflow: hidden; min-height: 66px;
-    background: rgba(29, 33, 44, 0.969); border: 1px solid #3c445c; padding: 12px 14px;
-  }
-  #toast.hover .card { background: rgba(38, 44, 59, 0.976); border-color: #4f5a78; }
-  #toast .hair { position: absolute; top: 0; left: 16px; right: 16px; height: 1px; background: linear-gradient(90deg, transparent, rgba(0, 217, 248, 0.5), transparent); }
-  #toast .prog { position: absolute; left: 0; bottom: 0; height: 1px; background: #00d9f8; opacity: 0.3; }
-  #toast.hover .prog { opacity: 0.55; }
-  #toast .c { display: flex; flex-direction: column; gap: 3px; }
-  #toast .metar { display: flex; align-items: center; gap: 6px; height: 17px; }
-  #toast .metar .d { width: 6px; height: 6px; border-radius: 3px; background: #00d9f8; flex: none; }
-  #toast .metar .app { flex: 1; font-size: 11px; font-weight: 500; color: #aeb8cc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #toast .metar .ts { font-family: var(--mono); font-size: 10px; color: #9aa6be; }
-  #toast .metar .jump { display: none; height: 17px; padding: 0 5px; border-radius: 4px; background: rgba(0, 217, 248, 0.18); font-family: var(--mono); font-size: 10px; font-weight: 600; color: #00d9f8; align-items: center; }
-  #toast.hover .metar .jump { display: flex; }
-  #toast.hover .metar .ts { display: none; }
-  #toast .sum { font-size: 13px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #toast .body { font-size: 11px; color: #c4cde0; line-height: 1.25; }
-
-  #mouse { position: absolute; left: 0; top: 0; width: 26px; height: 30px; opacity: 0; transform-origin: 3px 2px; }
-  #ripple { position: absolute; width: 10px; height: 10px; border-radius: 50%; border: 2px solid rgba(0, 217, 248, 0.9); opacity: 0; }
-
-  /* ── Screen-space overlays (not zoomed by the camera) ──────── */
-  #scrim { position: absolute; left: 0; right: 0; bottom: 0; height: 330px; background: linear-gradient(180deg, transparent, rgba(5, 7, 11, 0.88)); opacity: 0; }
-  #caption { position: absolute; left: 0; right: 0; bottom: 92px; text-align: center; font-family: var(--sans); font-size: 60px; font-weight: 700; letter-spacing: -0.5px; color: #fff; text-shadow: 0 2px 24px rgba(0, 0, 0, 0.55); white-space: nowrap; }
-  #caption .w { display: inline-block; margin: 0 0.13em; }
-  #caption .amb { color: #fbbf24; } #caption .sky { color: #60a5fa; } #caption .cy { color: #00d9f8; }
-  #keys { position: absolute; left: 0; right: 0; bottom: 110px; display: flex; justify-content: center; align-items: center; gap: 22px; opacity: 0; }
-  #keys .k {
-    min-width: 108px; height: 108px; padding: 0 30px; border-radius: 18px;
-    background: linear-gradient(180deg, #2a3042, #1f2433); border: 2px solid #4a5572;
-    box-shadow: 0 8px 0 #12151e, 0 14px 40px rgba(0, 0, 0, 0.5);
+  #keys { position: absolute; left: 0; right: 0; bottom: 56px; display: flex; justify-content: center; gap: 10px; opacity: 0; }
+  .cap {
+    min-width: 58px; height: 58px; padding: 0 16px; box-sizing: border-box;
     display: flex; align-items: center; justify-content: center;
-    font-family: var(--mono); font-size: 44px; font-weight: 700; color: #fff;
+    font: 600 24px/1 var(--sans); color: #f4f1ea;
+    background: linear-gradient(#2e2b27, #24221f); border: 1px solid #45413b;
+    border-bottom-width: 4px; border-radius: 12px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
   }
-  #keys .k.down { box-shadow: 0 2px 0 #12151e, 0 0 0 4px rgba(0, 217, 248, 0.35), 0 0 60px rgba(0, 217, 248, 0.35); border-color: #00d9f8; }
-  #keys .plus { font-family: var(--sans); font-size: 44px; color: #8f9cb6; font-weight: 600; }
-  #seglabels { position: absolute; inset: 0; pointer-events: none; }
-  #seglabels .sl { position: absolute; transform: translateX(-50%); text-align: center; font-family: var(--sans); font-size: 34px; font-weight: 700; white-space: nowrap; opacity: 0; }
-  #seglabels .sl .tick { width: 2px; height: 34px; margin: 0 auto 12px; border-radius: 2px; }
-  #endcard {
-    position: absolute; inset: 0; opacity: 0;
-    background:
-      radial-gradient(900px 520px at 50% 42%, rgba(0, 217, 248, 0.10), transparent 70%),
-      radial-gradient(1200px 700px at 50% 110%, rgba(124, 108, 240, 0.14), transparent 70%),
-      #080a10;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px;
-  }
-  #endcard .mark { display: flex; align-items: center; gap: 26px; }
-  #endcard .icon { font-family: var(--icon); font-size: 96px; color: #fbbf24; line-height: 1; }
-  #endcard .name { font-family: var(--sans); font-size: 120px; font-weight: 700; color: #fff; letter-spacing: -2px; line-height: 1; }
-  #endcard .stack { font-family: var(--mono); font-size: 32px; color: #9aa7c0; }
-  #endcard .stack b { color: #e6ecf7; font-weight: 600; }
-  #endcard .url { margin-top: 10px; font-family: var(--mono); font-size: 30px; color: #00d9f8; padding: 12px 26px; border-radius: 14px; border: 1px solid #3c445c; background: rgba(29, 33, 44, 0.9); }
-  #endcard .hairline { width: 460px; height: 1px; background: linear-gradient(90deg, transparent, rgba(0, 217, 248, 0.6), transparent); }
-  #grain { position: absolute; inset: 0; pointer-events: none; opacity: 0.05; mix-blend-mode: overlay; }
+  .cap.mono { font-family: var(--mono); font-size: 25px; }
+  .plus { align-self: center; color: #958f83; font: 600 24px var(--sans); }
+
+  #end { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; opacity: 0; }
+  #end h1 { margin: 0; font: 700 96px/1 var(--sans); color: #f4f1ea; letter-spacing: -2px; }
+  #end p { margin: 22px 0 0; font: 500 36px/1.2 var(--sans); color: #c2bcb0; }
+  #end code { margin-top: 34px; font: 500 24px var(--mono); color: #ffb02e; padding: 10px 18px; border: 1px solid #3b3833; border-radius: 10px; background: rgba(22, 21, 19, 0.7); }
+  #loop { position: absolute; inset: 0; width: 1920px; height: 1080px; opacity: 0; }
 </style>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute">
-  <filter id="mblur" x="-5%" y="0" width="110%" height="100%"><feGaussianBlur id="mblurStd" stdDeviation="0 0"/></filter>
-</svg>
-<div id="viewport">
-  <div id="camera">
-    <div id="world">
-      <div id="wallpaper"></div>
-      <div id="workspaces"></div>
-      <div id="waybar">
-        <div class="left" id="wsbtns"></div>
-        <div class="center">
-          <div class="clock" id="clock">14:<span class="mm"><span id="mmA">07</span><span id="mmB">08</span></span></div>
-          <div id="agents">
-            <span class="state a waiting" id="pillA"><span class="seg" id="segIcon">󰚩</span> <span class="seg" id="segUrg"><span class="hl"></span>1!</span> · <span class="seg" id="segRun"><span class="hl"></span>3</span> · <span class="seg" id="segDone"><span class="hl"></span>󰄬2</span></span>
-            <span class="state b working-done" id="pillB" style="opacity:0">󰚩 3 · 󰄬3</span>
-          </div>
-        </div>
-        <div class="right"><span>󰖩</span><span>󰕾 48%</span><span>󰁹 86%</span><span>󰐥</span></div>
-      </div>
-      <div id="drawer"><div class="hair"></div><div class="col" id="drawerCol"></div></div>
-      <div id="toast">
-        <div class="card">
-          <div class="hair"></div>
-          <div class="c">
-            <div class="metar"><span class="d"></span><span class="app" id="toastApp"></span><span class="jump">Jump ↗</span><span class="ts" id="toastTs">14:12</span></div>
-            <div class="sum" id="toastSum"></div>
-            <div class="body" id="toastBody"></div>
-          </div>
-          <div class="prog" id="toastProg"></div>
-        </div>
-      </div>
-      <div id="ripple"></div>
-      <svg id="mouse" viewBox="0 0 26 30"><path d="M3 2 L3 24 L8.6 18.8 L12.4 27.4 L16.2 25.8 L12.5 17.4 L20 17.2 Z" fill="#ffffff" stroke="#0b0e14" stroke-width="1.6" stroke-linejoin="round"/></svg>
-    </div>
+<div id="view">
+  <div id="cam">
+    <img id="frame" alt="">
+    <div id="ripple"></div>
+    <svg id="cursor" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg">
+      <path d="M3 2 L3 21 L8.2 16.4 L11.6 24 L15 22.5 L11.7 15.1 L18.6 15.1 Z" fill="#f8f6f1" stroke="#141310" stroke-width="1.6" stroke-linejoin="round"/>
+    </svg>
   </div>
-  <div id="scrim"></div>
-  <div id="seglabels"></div>
-  <div id="keys"></div>
   <div id="caption"></div>
-  <div id="endcard">
-    <div class="mark"><span class="icon">󰚩</span><span class="name">Swarmbar</span></div>
-    <div class="hairline"></div>
-    <div class="stack"><b>Hyprland</b> + <b>Waybar</b> + <b>Quickshell</b></div>
-    <div class="url">github.com/JohnDoeXX1333/swarmbar</div>
+  <div id="keys"></div>
+  <div id="end">
+    <h1>Swarmbar</h1>
+    <p>See which agent needs you.</p>
+    <code>github.com/JohnDoeXX1333/swarmbar</code>
   </div>
-  <svg id="grain" width="1920" height="1080"><filter id="gn"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="7" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="100%" height="100%" filter="url(#gn)"/></svg>
+  <img id="loop" alt="">
 </div>
-
 <script>
-(() => {
-  // ── helpers ────────────────────────────────────────────────
-  const $ = (s, r = document) => r.querySelector(s);
-  const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
-  const lerp = (a, b, p) => a + (b - a) * p;
-  const eio = p => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2);
-  const eout = p => 1 - Math.pow(1 - p, 3);
-  const ein = p => p * p * p;
-  const eoutQuint = p => 1 - Math.pow(1 - p, 5);
-  const seg = (t, a, b) => clamp((t - a) / (b - a));
-  const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const W = 1920, H = 1080;
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, u) => a + (b - a) * u;
+const easeIO = u => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+const easeOut = u => 1 - Math.pow(1 - u, 3);
+const ramp = (t, a, b) => clamp((t - a) / (b - a), 0, 1);
 
-  // tiny TS highlighter for the synthetic editors
-  const KW = /\b(import|from|export|function|return|const|let|interface|type|new|default|if|else|for|of|await|async)\b/;
-  function hl(line) {
-    const re = /(\/\/.*$)|("[^"]*"|'[^']*'|`[^`]*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Z][A-Za-z0-9]*\b)|(\b[a-zA-Z_]\w*(?=\())|(\b[a-zA-Z_]\w*\b)|([{}()[\];:,.<>=+\-*/?|&!]+)|(\s+)/g;
-    let out = "", m;
-    while ((m = re.exec(line))) {
-      const [tok, com, str, num, ty, fn, id, pun] = m;
-      if (com) out += `<span class="tk-com">${esc(tok)}</span>`;
-      else if (str) out += `<span class="tk-str">${esc(tok)}</span>`;
-      else if (num) out += `<span class="tk-num">${esc(tok)}</span>`;
-      else if (ty) out += `<span class="tk-ty">${esc(tok)}</span>`;
-      else if (fn) out += KW.test(tok) ? `<span class="tk-kw">${tok}</span>` : `<span class="tk-fn">${tok}</span>`;
-      else if (id) out += KW.test(tok) && tok.match(KW)[0] === tok ? `<span class="tk-kw">${tok}</span>` : esc(tok);
-      else if (pun) out += `<span class="tk-pun">${esc(tok)}</span>`;
-      else out += esc(tok);
-    }
-    return out;
-  }
-  function nvim(file, lang, code, curLine, cursorCol, extra = "") {
-    const lines = code.split("\n");
-    const rows = lines.map((l, i) => {
-      const n = i + 1;
-      let body = hl(l);
-      if (n === curLine && cursorCol != null) {
-        const pre = l.slice(0, cursorCol), ch = l.slice(cursorCol, cursorCol + 1) || " ", post = l.slice(cursorCol + 1);
-        body = hl(pre) + `<span class="cursor-blk">${esc(ch)}</span>` + hl(post);
-      }
-      return `<div class="row-n${n === curLine ? " cur" : ""}" style="${n === curLine ? "background:rgba(255,255,255,0.035)" : ""}"><span class="ln${n === curLine ? " cur" : ""}">${n}</span>${body}</div>`;
-    }).join("");
-    return `<div class="nvim"><div class="tabs"><span class="tab on">${file}</span>${extra}</div>
-      <div class="code">${rows}</div>
-      <div class="status"><span class="mode">NORMAL</span><span class="seg"> main</span><span class="seg" style="color:#e6ecf7">${file}</span><span class="sp"></span><span class="seg">${lang}</span><span class="seg">utf-8</span><span class="seg" style="color:#e6ecf7">${curLine}:${(cursorCol ?? 0) + 1}</span></div></div>`;
-  }
-  const P = (path, cmd = "") => `<span class="p-user">dev@box</span> <span class="p-path">~/code/${path}</span> <span class="p-arrow">❯</span> ${cmd}`;
+let TL = null, OPT = {}, EV = {};
+const ev = (name, n = 0, fallback = 0) => (EV[name] && EV[name][n] !== undefined ? EV[name][n] : fallback);
 
-  // ── Synthetic workspaces ───────────────────────────────────
-  // Layout: waybar exclusive zone 40px, gaps_out 10, gaps_in 5 -> windows start at y=50.
-  const TOP = 50, L = 10, R = 1910, B = 1070, GAP = 10;
-  const box = (x1, y1, x2, y2) => `left:${x1}px;top:${y1}px;width:${x2 - x1}px;height:${y2 - y1}px`;
-  const split = 1910 * 0.6;
+const DUR = 38.0;
+const JUMP = { x: 1862, y: 114 };
+const CAPTIONS = [
+  [0.0, 3.2, "Seven agents. Five workspaces."],
+  [3.2, 5.6, "Two of them need you."],
+  [5.6, 9.8, "Sorted by who is blocked."],
+  [9.8, 13.0, "One key. You are there."],
+  [13.0, 18.6, "Search every session. Live."],
+  [18.6, 24.6, "Ready fades. Blocked stays."],
+  [24.6, 32.0, "Three themes. Switch live."],
+];
 
-  const pricingTs = `import { fromCents } from "./money";
+window.__setup = (timeline, opts) => {
+  TL = timeline; OPT = opts || {};
+  EV = {};
+  for (const e of TL.events) (EV[e.name] = EV[e.name] || []).push(e.t);
+  if (OPT.loopSrc) $("loop").src = OPT.loopSrc;
+  $("caption").style.display = OPT.captions === false ? "none" : "";
+};
 
-export interface LineItem {
-  sku: string;
-  qty: number;
-  unitPrice: number; // cents, never floats
+// Camera: world focus point (fx, fy) and zoom k, clamped so the frame always fills the view
+function shot(k, fx, fy) { return { k, fx, fy }; }
+function mix(a, b, u) { return { k: lerp(a.k, b.k, u), fx: lerp(a.fx, b.fx, u), fy: lerp(a.fy, b.fy, u) }; }
+function camera(t) {
+  const wide = shot(1, 960, 540);
+  const pill = shot(1.6, 960, 20);
+  const drawer = shot(1.35, 960, 340);
+  const search = shot(1.35, 960, 300);
+  const toasts = shot(1.5, 1724, 170);
+  const themes = shot(1.1, 1047, 470);
+  const jump2 = ev("jump:ws2", 0, 9.97), jump5 = ev("jump:ws5", 0, 17.4), jump4 = ev("jump:ws4", 0, 23.3);
+  let c = wide, settle = 0;
+  if (t < 3.2) c = wide;
+  else if (t < 5.6) c = mix(wide, pill, easeIO(ramp(t, 3.2, 3.7)));
+  else if (t < jump2) {
+    const d = mix(pill, drawer, easeIO(ramp(t, 5.6, 6.1)));
+    c = { ...d, k: d.k * (1 + 0.02 * ramp(t, 6.1, jump2)) }; // slow 2% drift
+  } else if (t < 13.0) { c = wide; settle = 6 * (1 - easeOut(ramp(t, jump2, jump2 + 0.35))); }
+  else if (t < jump5) c = mix(wide, search, easeIO(ramp(t, 13.0, 13.5)));
+  else if (t < 18.6) c = mix(search, wide, easeIO(ramp(t, jump5, jump5 + 0.5)));
+  else if (t < jump4) c = mix(wide, toasts, easeIO(ramp(t, 18.6, 19.1)));
+  else if (t < 24.6) c = mix(toasts, wide, easeIO(ramp(t, jump4, jump4 + 0.6)));
+  else if (t < 32.0) c = themes;
+  else c = mix(themes, wide, easeIO(ramp(t, 32.0, 32.6)));
+  const k = c.k;
+  const tx = clamp(960 - c.fx * k, 1920 - 1920 * k, 0);
+  const ty = clamp(540 - c.fy * k, 1080 - 1080 * k, 0) + settle;
+  return { k, tx, ty };
 }
 
-export function subtotal(items: LineItem[]): number {
-  return items.reduce((sum, i) => sum + i.qty * i.unitPrice, 0);
-}
-
-export function applyDiscount(cents: number, pct: number): number {
-  return Math.round(cents * (1 - pct / 100));
-}
-
-export function formatPrice(cents: number, locale = "en-US") {
-  return new Intl.NumberFormat(locale, {
-    style: "currency",
-    currency: "USD",
-  }).format(fromCents(cents));
-}
-
-// TODO(dev): tiered pricing for annual plans
-export const PLANS = [
-  { id: "starter", monthly: 900 },
-  { id: "team", monthly: 2900 },
-  { id: "scale", monthly: 9900 },
-];`;
-
-  const WS = {
-    1: `
-      <div class="win active" style="${box(L, TOP, split - GAP / 2, B)}">${nvim("src/lib/pricing.ts", "typescript", pricingTs, 14, 4)}</div>
-      <div class="win" style="${box(split + GAP / 2, TOP, R, 560)}"><div class="term">${P("landing-v3", "pnpm dev")}
-<span class="dim">&gt; landing-v3@3.2.0 dev</span>
-<span class="dim">&gt; vite</span>
-
-  <span class="ok">VITE v6.1.0</span>  <span class="mut">ready in</span> <span class="wht">412 ms</span>
-
-  <span class="ok">➜</span>  <span class="wht">Local:</span>   <span class="sky">http://localhost:5173/</span>
-  <span class="dim">➜  Network: use --host to expose</span>
-
-<span class="dim">14:05:12</span> <span class="vio">[vite]</span> hmr update <span class="mut">/src/lib/pricing.ts</span>
-<span class="dim">14:06:40</span> <span class="vio">[vite]</span> hmr update <span class="mut">/src/pages/Pricing.tsx</span></div></div>
-      <div class="win" style="${box(split + GAP / 2, 570, R, B)}"><div class="term">${P("landing-v3", "git log --oneline -6")}
-<span class="warn">a41c9e2</span> pricing: integer cents everywhere
-<span class="warn">7be03d1</span> hero: tighten copy
-<span class="warn">19f2a7c</span> nav: mobile sheet
-<span class="warn">c0d81ee</span> deps: vite 6.1
-<span class="warn">5e6b4a0</span> footer: legal links
-<span class="warn">2d9a113</span> init landing v3
-${P("landing-v3")}<span class="cursor-blk"> </span></div></div>`,
-
-    2: `
-      <div class="win active" style="${box(L, TOP, split - GAP / 2, B)}"><div class="term" style="font-size:15.5px">${P("checkout-api", "claude")}
-<div class="cc-box"><span class="acc">✻</span> <span class="wht">Welcome to Claude Code</span>
-
-  <span class="dim">cwd: ~/code/checkout-api</span></div>
-
-<span class="mut">&gt;</span> <span class="wht">Fix flaky checkout test (attempt 4)</span>
-
-<span class="acc">●</span> <span class="wht">Read</span>(test/checkout.spec.ts)
-  <span class="dim">⎿  Read 212 lines</span>
-<span class="acc">●</span> <span class="wht">Bash</span>(npx vitest run test/checkout.spec.ts --repeat 10)
-  <span class="dim">⎿  </span><span class="bad">3 failed</span><span class="dim"> | </span><span class="ok">7 passed</span><span class="dim">  "applies coupon before tax"</span>
-<span class="acc">●</span> The cart fixture races the mocked payment intent, and the
-  installed <span class="warn">@stripe/mock</span> differs from the lockfile. A clean
-  install should pin it before I touch the test.
-
-<div class="cc-perm"><span class="warn" style="font-weight:700">Allow: rm -rf node_modules &amp;&amp; npm ci?</span>
-  <span class="dim">Bash command</span>
-    <span class="wht">rm -rf node_modules &amp;&amp; npm ci</span>
-    <span class="dim">Reinstall dependencies from package-lock.json</span>
-
-  Do you want to proceed?
-  <span class="cc-sel"> ❯ 1. Yes </span>
-    2. Yes, and don't ask again for <span class="wht">npm ci</span>
-    3. No, and tell Claude what to do differently <span class="dim">(esc)</span></div></div></div>
-      <div class="win" style="${box(split + GAP / 2, TOP, R, B)}"><div class="term" style="font-size:14px">${P("checkout-api", "npx vitest --watch")}
-
- <span class="sky">DEV</span>  <span class="mut">v3.0.5 ~/code/checkout-api</span>
-
- <span class="ok">✓</span> test/cart.spec.ts <span class="dim">(18 tests) 41ms</span>
- <span class="ok">✓</span> test/tax.spec.ts <span class="dim">(9 tests) 12ms</span>
- <span class="bad">✗</span> test/checkout.spec.ts <span class="dim">(14 tests | 1 failed) 388ms</span>
-   <span class="bad">✗</span> applies coupon before tax
-     <span class="bad">AssertionError:</span> expected <span class="ok">4410</span> to be <span class="bad">4400</span>
-     <span class="dim">❯ test/checkout.spec.ts:87:31</span>
-
- <span class="mut">Test Files</span>  <span class="bad">1 failed</span> | <span class="ok">2 passed</span> <span class="dim">(3)</span>
-      <span class="mut">Tests</span>  <span class="bad">1 failed</span> | <span class="ok">40 passed</span> <span class="dim">(41)</span>
-   <span class="mut">Duration</span>  <span class="dim">1.12s</span>
-
- <span class="warn">FAIL</span>  <span class="dim">Tests failed. Watching for file changes...</span>
-       <span class="dim">press</span> h <span class="dim">to show help,</span> q <span class="dim">to quit</span></div></div>`,
-
-    4: `
-      <div class="win active" style="${box(L, TOP, 955, B)}"><div class="term">${P("landing-v3", "omp")}
-<span class="vio">π</span> <span class="wht">Migrate Tailwind 3 → 4, touch nothing else</span>
-
-<span class="vio">▸</span> scanning 64 files for <span class="warn">@apply</span>, <span class="warn">theme()</span>, config refs
-<span class="vio">▸</span> tailwind.config.js → <span class="sky">@theme</span> in src/app.css
-<span class="vio">▸</span> rewrite <span class="mut">bg-opacity-*</span> → <span class="mut">bg-black/…</span>  <span class="dim">(23 sites)</span>
-<span class="vio">▸</span> rewrite <span class="mut">shadow-sm</span> → <span class="mut">shadow-xs</span>    <span class="dim">(11 sites)</span>
-
-<span class="dim">src/app.css</span>
-<span class="del">- @tailwind base;</span>
-<span class="del">- @tailwind components;</span>
-<span class="del">- @tailwind utilities;</span>
-<span class="add">+ @import "tailwindcss";</span>
-<span class="add">+ @theme {</span>
-<span class="add">+   --color-brand: oklch(0.72 0.15 210);</span>
-<span class="add">+ }</span>
-
-<span class="sky">●</span> <span class="mut">running</span> pnpm build <span class="dim">… 12m</span></div></div>
-      <div class="win" style="${box(965, TOP, R, B)}">${nvim("src/app.css", "css", `@import "tailwindcss";
-
-@theme {
-  --color-brand: oklch(0.72 0.15 210);
-  --font-display: "Inter", sans-serif;
-  --radius-card: 14px;
-}
-
-.card {
-  border-radius: var(--radius-card);
-}`, 4, 2)}</div>`,
-
-    5: `
-      <div class="win active" style="${box(L, TOP, R, B)}"><div class="t3">
-        <div class="side">
-          <div class="brand"><span class="lg"></span>T3 Code</div>
-          <div class="newbtn">+ New thread</div>
-          <div class="proj">BILLING-SVC</div>
-          <div class="th on" id="t3active"><span class="d" style="background:#60a5fa"></span>Why is the invoice off by 1 cent<span class="ag">3m</span></div>
-          <div class="th"><span class="d" style="background:#6ee7b7"></span>Add retry to webhook handler<span class="ag">8m</span></div>
-          <div class="th"><span class="d" style="background:#3f475b"></span>Stripe test clock fixtures<span class="ag">2d</span></div>
-          <div class="proj">CHECKOUT-API</div>
-          <div class="th"><span class="d" style="background:#3f475b"></span>Coupon stacking rules<span class="ag">4d</span></div>
-          <div class="proj">LANDING-V3</div>
-          <div class="th"><span class="d" style="background:#3f475b"></span>Pricing page copy pass<span class="ag">1w</span></div>
-        </div>
-        <div class="main">
-          <div class="bar"><span class="tt" id="t3title">Why is the invoice off by 1 cent</span><span class="chip">WORKING</span><span class="pj">~/code/billing-svc · thread 7f3a9c21</span></div>
-          <div class="msgs">
-            <div class="u">Invoice <code>INV-4821</code> shows <code>$119.99</code> but the line items add up to <code>$120.00</code>. Why is it off by 1 cent?</div>
-            <div class="tool">read  src/invoice/total.ts<br>grep  "toFixed" src/ · 4 matches<br>run   npm test -- invoice  · 1 failing</div>
-            <div class="a">Each line is rounded with <code>Math.round(x * 100) / 100</code> before it is summed, while tax is applied to the unrounded subtotal. Three lines at <code>$39.996</code> each lose a fraction, and the floats drift by exactly one cent. Switching the whole pipeline to integer cents fixes it:</div>
-            <div class="diff"><span style="color:#8f9cb6">src/invoice/total.ts</span>
-<span style="color:#f87171">- const line = Math.round(item.qty * item.price * 100) / 100;</span>
-<span style="color:#6ee7b7">+ const line = item.qty * item.unitCents;            // integer cents</span>
-<span style="color:#f87171">- return lines.reduce((a, b) =&gt; a + b, 0).toFixed(2);</span>
-<span style="color:#6ee7b7">+ return lines.reduce((a, b) =&gt; a + b, 0);           // format at the edge</span></div>
-            <div class="working"><span class="sp" id="t3spin"></span>Working · updating 3 call sites and the invoice snapshot test</div>
-          </div>
-          <div class="composer">Ask a follow-up…<span class="m">billing-svc · main</span></div>
-        </div>
-      </div></div>`,
-
-    7: `
-      <div class="win active" style="${box(L, TOP, split - GAP / 2, B)}"><div class="term">${P("infra", "agy")}
-<span class="vio">◈</span> <span class="wht">Bump 47 deps, pray</span>
-
-<span class="mut">resolving</span> 47 outdated packages across 6 workspaces
-<span class="ok">✓</span> @aws-sdk/client-s3     3.712.0 → <span class="ok">3.740.1</span>
-<span class="ok">✓</span> pulumi                 3.142.0 → <span class="ok">3.150.0</span>
-<span class="ok">✓</span> zod                    3.23.8  → <span class="ok">3.24.2</span>
-<span class="ok">✓</span> typescript             5.6.3   → <span class="ok">5.7.3</span>
-<span class="warn">!</span> eslint                 8.57.1  → <span class="warn">9.20.0</span> <span class="dim">(flat config)</span>
-<span class="ok">✓</span> vitest                 2.1.8   → <span class="ok">3.0.5</span>
-<span class="sky">●</span> <span class="mut">pnpm -r test</span>  <span class="dim">31/47 packages green</span>
-  <span class="sky">██████████████████████</span><span class="dim">░░░░░░░░░░░</span> 66%</div></div>
-      <div class="win" style="${box(split + GAP / 2, TOP, R, B)}"><div class="term" style="font-size:14px">${P("infra", "pnpm outdated -r | head")}
-<span class="mut">Package          Current  Latest</span>
-eslint           8.57.1   <span class="warn">9.20.0</span>
-pulumi           3.142.0  <span class="ok">3.150.0</span>
-prettier         3.3.3    <span class="ok">3.5.1</span>
-tsx              4.19.1   <span class="ok">4.19.2</span>
-undici           6.21.0   <span class="ok">7.3.0</span>
-@types/node      22.9.0   <span class="ok">22.13.4</span></div></div>`,
-
-    9: `
-      <div class="win active" style="${box(L, TOP, split - GAP / 2, B)}"><div class="term">${P("docs", "claude")}
-<span class="mut">&gt;</span> <span class="wht">Delete the TODO from 2023</span>
-
-<span class="acc">●</span> <span class="wht">Grep</span>("TODO.*2023")
-  <span class="dim">⎿  Found 1 match in guides/deploy.md</span>
-<span class="acc">●</span> <span class="wht">Update</span>(guides/deploy.md)
-  <span class="dim">⎿  Updated with</span> <span class="add">3 additions</span> <span class="dim">and</span> <span class="del">41 removals</span>
-<span class="acc">●</span> Removed the stale TODO block and the deploy steps it
-  pointed at; they moved to runbooks/ in March.
-
-<span class="ok">✓ Done</span> <span class="dim">· +3 -41 · 2m</span></div></div>
-      <div class="win" style="${box(split + GAP / 2, TOP, R, B)}"><div class="term" style="font-size:14px">${P("docs", "git diff --stat")}
- guides/deploy.md | 44 <span class="add">+++</span><span class="del">-----------------------------------------</span>
- 1 file changed, <span class="add">3 insertions(+)</span>, <span class="del">41 deletions(-)</span></div></div>`,
+function keysAt(t) {
+  const caps = [];
+  const add = (name, n, label, dur = 0.7) => {
+    const at = ev(name, n, -9);
+    if (t >= at && t < at + dur) caps.push({ at, dur, label });
   };
-  const WS_ORDER = [1, 2, 4, 5, 7, 9];
-
-  // ── Timeline ───────────────────────────────────────────────
-  // Workspace switches: [t0, duration, from, to]
-  const SWITCHES = [
-    [0.30, 0.20, 2, 4], [0.60, 0.20, 4, 5], [0.90, 0.20, 5, 7], [1.20, 0.20, 7, 9], [1.50, 0.34, 9, 1],
-    [12.50, 0.32, 1, 2],
-    [16.32, 0.32, 2, 5],
-    [18.05, 0.30, 5, 1],
-    [21.45, 0.30, 1, 2],
-  ];
-  const DRAWER = [
-    { tIn: 5.90, tOut: 12.40, press: [{ t: 12.05, slot: 1 }] },
-    { tIn: 15.05, tOut: 16.20, press: [{ t: 15.85, slot: 3 }] },
-  ];
-  const KEYS = [
-    { t0: 5.05, t1: 6.25, keys: ["Super", "B"], down: 5.55 },
-    { t0: 11.85, t1: 12.75, keys: ["1"], down: 12.05 },
-    { t0: 15.30, t1: 16.25, keys: ["3"], down: 15.85 },
-  ];
-  const CAPTIONS = [
-    { t0: 0.22, t1: 1.12, html: "7 agents. 5 workspaces." },
-    { t0: 1.20, t1: 2.05, html: 'One is <span class="amb">waiting</span> on you.' },
-    { t0: 7.30, t1: 11.75, html: 'Sorted by who <span class="amb">needs you</span>.' },
-    { t0: 12.85, t1: 14.85, html: "Press 1. You're there." },
-    { t0: 16.70, t1: 17.95, html: 'Even the <span class="sky">exact thread</span>.' },
-    { t0: 19.75, t1: 21.95, html: 'Forgot one? It <span class="cy">nudges</span>. Gently.', align: "left" },
-  ];
-  const SWEEPS = [
-    { t0: 7.50, t1: 8.55, group: "urgent", color: "251,191,36" },
-    { t0: 8.70, t1: 9.95, group: "working", color: "96,165,250" },
-    { t0: 10.10, t1: 11.20, group: "done", color: "110,231,183" },
-  ];
-  const TOAST = { tIn: 19.60, hover: 20.72, click: 21.18, tOut: 21.26, timeout: 8.5 };
-  const CLOCK = { t0: 18.55, step: 0.15, from: 7, to: 12 };
-  const PILL_SWAP = 22.42;
-  const END = { fadeOutEnd: 0.30, fadeIn0: 22.95, fadeIn1: 23.40 };
-
-  // Camera keyframes in world coords: focus (fx,fy) maps to screen (sx,sy) at scale k.
-  const A = {}; // anchors measured after layout
-  function camKeys() {
-    const c = { fx: 960, fy: 540, sx: 960, sy: 540, k: 1 };
-    const pill = { fx: A.pill.x, fy: A.pill.y, sx: 960, sy: 300, k: 3.6 };
-    const drawer = { fx: A.drawer.x, fy: A.drawer.y, sx: 960, sy: 440, k: 1.42 };
-    const prompt = { fx: A.prompt.x, fy: A.prompt.y, sx: 900, sy: 430, k: 1.42 };
-    const thread = { fx: 770, fy: 300, sx: 960, sy: 400, k: 1.3 };
-    const clock = { fx: A.clock.x, fy: A.clock.y, sx: 960, sy: 380, k: 3.2 };
-    const toast = { fx: W, fy: H, sx: W, sy: H, k: 2.0 };
-    return [
-      [0, c], [2.05, c], [2.85, pill], [4.70, pill], [5.15, c],
-      [6.05, c], [6.85, drawer], [12.20, drawer], [12.62, c],
-      [13.05, c], [13.85, prompt], [14.75, prompt], [15.05, c],
-      [15.10, c], [15.50, drawer], [16.22, drawer], [16.55, c],
-      [16.75, c], [17.45, thread], [17.95, thread], [18.20, c],
-      [18.25, c], [18.55, clock], [19.30, clock], [19.85, toast], [21.20, toast], [21.55, c],
-      [21.85, c], [22.20, pill], [22.95, pill], [23.40, c], [24.01, c],
-    ];
+  const sb = [["Super", "mono:B"]];
+  for (let i = 0; i < (EV["key:super+b"] || []).length; i++) add("key:super+b", i, sb[0], 0.9);
+  for (let i = 0; i < (EV["key:1"] || []).length; i++) add("key:1", i, ["mono:1"]);
+  for (let i = 0; i < (EV["key:y"] || []).length; i++) add("key:y", i, ["mono:Y"]);
+  add("key:/", 0, ["mono:/"], 0.45);
+  add("key:enter", 0, ["Enter"]);
+  add("key:t", 0, ["mono:T"]);
+  add("key:2", 0, ["mono:2"]);
+  add("key:3", 0, ["mono:3"]);
+  add("key:esc", 0, ["Esc"]);
+  const ty = ev("type:invoice", 0, -9);
+  const word = "invoice";
+  if (t >= ty && t < ty + word.length * 0.09 + 0.6) {
+    const n = clamp(Math.floor((t - ty) / 0.09) + 1, 1, word.length);
+    caps.push({ at: ty, dur: word.length * 0.09 + 0.6, label: ["mono:" + word.slice(0, n)] });
   }
-  let CAM = null;
-  function camAt(t) {
-    for (let i = 0; i < CAM.length - 1; i++) {
-      const [t0, a] = CAM[i], [t1, b] = CAM[i + 1];
-      if (t >= t0 && t <= t1) {
-        const p = eio(seg(t, t0, t1));
-        const k = Math.exp(lerp(Math.log(a.k), Math.log(b.k), p));
-        // interpolate so the zoom feels anchored: blend focus/screen points linearly
-        return { k, fx: lerp(a.fx, b.fx, p), fy: lerp(a.fy, b.fy, p), sx: lerp(a.sx, b.sx, p), sy: lerp(a.sy, b.sy, p) };
-      }
-    }
-    return CAM[CAM.length - 1][1];
+  return caps.length ? caps[caps.length - 1] : null;
+}
+
+let lastKeys = "";
+function renderKeys(t) {
+  const k = keysAt(t);
+  const el = $("keys");
+  if (!k) { el.style.opacity = 0; return; }
+  const sig = k.label.join("|");
+  if (sig !== lastKeys) {
+    el.innerHTML = k.label.map(l => l.startsWith("mono:")
+      ? `<div class="cap mono">${l.slice(5)}</div>`
+      : `<div class="cap">${l}</div>`).join('<div class="plus">+</div>');
+    lastKeys = sig;
   }
+  const u = t - k.at;
+  const a = Math.min(ramp(u, 0, 0.08), 1 - ramp(u, k.dur - 0.2, k.dur));
+  el.style.opacity = a;
+  el.style.transform = `translateY(${(1 - easeOut(ramp(u, 0, 0.12))) * 10}px) scale(${lerp(0.94, 1, easeOut(ramp(u, 0, 0.12)))})`;
+}
 
-  // ── Build DOM ──────────────────────────────────────────────
-  let FIX = null, rows = [], groups = {};
-  function dotColor(st) { return { waiting: "#fbbf24", error: "#f87171", working: "#60a5fa", done: "#6ee7b7" }[st] || "#6b7488"; }
-  function sectionTitle(st) { return st === "waiting" || st === "error" ? "NEEDS INPUT" : st === "working" ? "RUNNING" : st === "done" ? "READY TO REVIEW" : "IDLE"; }
-  function sectionKey(st) { return st === "waiting" || st === "error" ? "urgent" : st; }
-  function kindGlyph(k) { return { claude: "✦", omp: "π", t3: "⌘", agy: "◈", herdr: "⬡" }[k] || "●"; }
-  function kindLabel(k) { return { t3: "T3", claude: "Claude", omp: "OMP", agy: "Agy", herdr: "Herdr", codex: "Codex" }[k] || k || "Agent"; }
-
-  function buildDrawer(fx, opts = {}) {
-    const c = fx.counts;
-    const urg = c.waiting + c.error;
-    // Same split + ordering as applySnapshot()/rebuildVisible() (radar emits STATUS_ORDER sorted)
-    const order = { waiting: 0, error: 1, working: 2, done: 3, idle: 4 };
-    const agents = fx.agents.map((a, i) => ({ ...a, _i: i })).sort((a, b) => (order[a.status] - order[b.status]) || (a._i - b._i));
-    const active = agents.filter(a => a.status !== "idle"), idle = agents.filter(a => a.status === "idle");
-    let html = `
-      <div class="hdr"><span class="ttl">Swarmbar</span>${urg > 0 ? `<span class="badge">${urg} needs you</span>` : ""}<span class="fill"></span>
-        ${urg + c.done > 0 ? `<span class="clear">Clear</span>` : ""}<span class="x">×</span></div>
-      <div class="tabs">
-        ${[["All", urg + c.working + c.done, "#ffffff", true], ["Needs you", urg], ["Running", c.working], ["Ready", c.done]]
-          .filter((t, i) => i === 0 || t[1] > 0)
-          .map(([l, n, acc, on]) => `<div class="t${on ? " on" : ""}"><span class="l">${l}</span>${n > 0 ? `<span class="n" style="${on ? `color:${acc}` : ""}">${n}</span>` : ""}</div>`).join("")}
-      </div>
-      <div class="divider"></div>
-      <div class="list"><div class="listcol">`;
-    let prev = "", slot = 0;
-    for (const a of active) {
-      const sec = sectionKey(a.status), show = sec !== prev;
-      prev = sec; slot++;
-      const sub = a.detail && a.detail.length ? a.detail : a.project;
-      html += `<div class="dlg" data-group="${sec}">
-        ${show ? `<div class="sech${slot === 1 ? " first" : ""}${sec === "urgent" ? " urg" : ""}">${sectionTitle(a.status)}</div>` : ""}
-        <div class="row" data-slot="${slot}" data-status="${a.status}" data-id="${esc(a.id)}">
-          <div class="dotbox"><div class="dot" style="background:${dotColor(a.status)}"></div></div>
-          <div class="txt"><div class="title">${esc(a.title)}</div><div class="meta${a.status === "waiting" ? " w" : ""}">${kindGlyph(a.kind)} ${kindLabel(a.kind)} · ${esc(sub)}</div></div>
-          ${a.workspace > 0 ? `<div class="wsp">WS ${a.workspace}</div>` : ""}
-          <div class="age">${esc(a.age)}</div>
-          <div class="kc">${slot <= 9 ? `<span>${slot}</span>` : ""}</div>
-        </div></div>`;
-    }
-    if (idle.length) {
-      html += `<div class="idle">${opts.showIdle ? "▾ " : "▸ "}IDLE (${idle.length})</div>`;
-      if (opts.showIdle) for (const a of idle) {
-        html += `<div style="height:40px;border-radius:8px;display:flex;align-items:center;gap:10px;padding:0 10px 0 12px">
-          <span style="width:6px;height:6px;border-radius:3px;background:#6b7488;flex:none"></span>
-          <span style="flex:1;font-size:12px;color:#bcc6da;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.title)}</span>
-          <span style="font-size:11px;color:#8f9cb6">${kindLabel(a.kind)}</span>
-          <span style="width:34px;text-align:right;font-family:var(--mono);font-size:10px;color:#9aa7c0">WS ${a.workspace}</span></div>`;
-      }
-    }
-    html += `</div></div>
-      <div class="divider"></div>
-      <div class="foot"><span>1-9 jump · ↑↓/Enter · Tab filter · Esc</span><span class="fill"></span><span>${c.total} tracked</span></div>`;
-    $("#drawerCol").innerHTML = html;
-    rows = [...document.querySelectorAll("#drawer .row")];
-    // Group sweep overlays (span rows of each section)
-    groups = {};
-    const list = $("#drawer .list");
-    for (const key of ["urgent", "working", "done"]) {
-      const rs = rows.filter(r => r.closest(".dlg").dataset.group === key);
-      if (!rs.length) continue;
-      const top = rs[0].offsetTop + rs[0].closest(".dlg").offsetTop;
-      const last = rs[rs.length - 1];
-      const bottom = last.offsetTop + last.closest(".dlg").offsetTop + last.offsetHeight;
-      const sw = document.createElement("div");
-      sw.className = "sweep";
-      sw.style.top = top + "px"; sw.style.height = (bottom - top) + "px";
-      sw.innerHTML = "<i></i>";
-      list.appendChild(sw);
-      const hdr = rs[0].closest(".dlg").querySelector(".sech");
-      groups[key] = { sw, hdr };
+function renderCaption(t) {
+  const el = $("caption");
+  let a = 0, text = "";
+  for (const [s, e, c] of CAPTIONS) {
+    if (t >= s && t < e) {
+      text = c;
+      a = Math.min(s === 0 ? 1 : ramp(t, s, s + 0.12), 1 - ramp(t, e - 0.12, e));
     }
   }
+  if (el.textContent !== text) el.textContent = text;
+  el.style.opacity = a;
+}
 
-  function buildToast(fx) {
-    const a = fx.agents.find(x => x.status === "waiting");
-    // agent-radar.py re-nudge payload: appName "<Kind> · <age>", summary title, body "<verb> · WS n", kind "recall"
-    $("#toastApp").textContent = `${kindLabel(a.kind) === "Claude" ? "Claude" : kindLabel(a.kind)} · ${a.age}`;
-    $("#toastSum").textContent = a.title;
-    $("#toastBody").textContent = `Waiting for input · WS ${a.workspace}`;
+function renderCursor(t, cam) {
+  const click = ev("click:jump", 0, 23.07), gone = ev("jump:ws4", 0, click + 0.2) + 0.25;
+  const from = { x: 1560, y: 520 };
+  const u = easeIO(ramp(t, click - 0.5, click - 0.05));
+  const x = lerp(from.x, JUMP.x, u), y = lerp(from.y, JUMP.y, u);
+  const a = Math.min(ramp(t, click - 0.75, click - 0.55), 1 - ramp(t, gone, gone + 0.15));
+  const cur = $("cursor");
+  const inv = 1 / cam.k;
+  const press = t >= click && t < click + 0.12 ? 0.88 : 1;
+  cur.style.opacity = a;
+  cur.style.transform = `translate(${x - 3 * inv}px, ${y - 2 * inv}px) scale(${inv * press})`;
+  const r = $("ripple");
+  const ru = ramp(t, click, click + 0.45);
+  if (ru > 0 && ru < 1) {
+    const rad = lerp(6, 34, easeOut(ru)) * inv;
+    r.style.width = r.style.height = `${rad * 2}px`;
+    r.style.transform = `translate(${x - rad}px, ${y - rad}px)`;
+    r.style.borderWidth = `${2 * inv}px`;
+    r.style.opacity = 0.9 * (1 - ru);
+  } else r.style.opacity = 0;
+}
+
+function renderEnd(t) {
+  const a = ramp(t, 32.4, 32.9) * (1 - ramp(t, 36.4, 37.4));
+  const el = $("end");
+  el.style.opacity = a;
+  el.style.transform = `translateY(${(1 - easeOut(ramp(t, 32.4, 33.0))) * 14}px)`;
+  $("loop").style.opacity = OPT.loopSrc ? easeIO(ramp(t, 36.4, 38.0)) : 0;
+}
+
+window.__frame = async (t, src) => {
+  const img = $("frame");
+  if (img.getAttribute("src") !== src) {
+    img.src = src;
+    await img.decode();
   }
-
-  function rectIn(el) {
-    // world-space center of an element (camera is identity during measurement)
-    const r = el.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, l: r.left, t: r.top };
-  }
-
-  let wsEls = {}, wsBtns = {};
-  window.__init = function (fixture, opts = {}) {
-    FIX = fixture;
-    const wrap = $("#workspaces");
-    for (const n of WS_ORDER) {
-      const d = document.createElement("div");
-      d.className = "ws"; d.innerHTML = WS[n]; d.style.visibility = "hidden";
-      wrap.appendChild(d); wsEls[n] = d;
-      const b = document.createElement("div");
-      b.className = "wsb"; b.textContent = n; $("#wsbtns").appendChild(b); wsBtns[n] = b;
-    }
-    buildDrawer(fixture, opts);
-    buildToast(fixture);
-    // measure anchors with identity camera, drawer visible for layout
-    $("#camera").style.transform = "none";
-    wsEls[2].style.visibility = "visible"; wsEls[5].style.visibility = "visible";
-    A.pill = rectIn($("#pillA"));
-    A.segs = ["#segUrg", "#segRun", "#segDone"].map(s => rectIn($(s)));
-    A.clock = rectIn($("#clock"));
-    A.drawer = rectIn($("#drawer"));
-    A.prompt = rectIn(wsEls[2].querySelector(".cc-perm"));
-    A.t3 = (() => { const t = rectIn(wsEls[5].querySelector("#t3title")); const s = rectIn(wsEls[5].querySelector("#t3active")); return { x: (s.l + 640), y: t.y + 150 }; })();
-    A.toast = rectIn($("#toast"));
-    A.row1 = rectIn(rows[0]);
-    wsEls[2].style.visibility = "hidden"; wsEls[5].style.visibility = "hidden";
-    CAM = camKeys();
-    // segment labels (screen space)
-    const labels = [["needs you", "#fbbf24"], ["running", "#60a5fa"], ["done", "#6ee7b7"]];
-    $("#seglabels").innerHTML = labels.map(([l, c]) => `<div class="sl" style="color:${c}"><div class="tick" style="background:${c}"></div>${l}</div>`).join("");
-    return { anchors: A };
-  };
-
-  // ── Per-frame state ────────────────────────────────────────
-  function wsState(t) {
-    let cur = 2;
-    for (const [t0, d, from, to] of SWITCHES) {
-      if (t < t0) break;
-      if (t < t0 + d) {
-        const p = eio(seg(t, t0, t0 + d));
-        const dir = WS_ORDER.indexOf(to) > WS_ORDER.indexOf(from) ? 1 : -1;
-        const v = Math.sin(Math.PI * seg(t, t0, t0 + d)); // velocity proxy for motion blur
-        return { from, to, p, dir, blur: v * (d < 0.25 ? 34 : 26) };
-      }
-      cur = to;
-    }
-    return { from: cur, to: cur, p: 1, dir: 1, blur: 0 };
-  }
-
-  function drawerState(t) {
-    for (const d of DRAWER) {
-      if (t >= d.tIn - 0.01 && t < d.tOut + 0.3) {
-        // AgentsOverlay: y -8 -> 0 (180ms OutCubic), opacity 0 -> 1 (140ms OutCubic); same on close
-        const pin = seg(t, d.tIn, d.tIn + 0.24), pout = seg(t, d.tOut, d.tOut + 0.18);
-        const open = eout(pin) * (1 - eout(pout));
-        const y = lerp(-8, 0, eout(pin)) + lerp(0, -8, eout(pout));
-        let press = null;
-        for (const p of d.press) if (t >= p.t && t < p.t + 0.32) press = p.slot;
-        return { open, y, press, d };
-      }
-    }
-    return { open: 0, y: -8, press: null };
-  }
-
-  function setCaption(t) {
-    const cap = $("#caption");
-    const c = CAPTIONS.find(c => t >= c.t0 - 0.01 && t < c.t1 + 0.25);
-    if (!c) { cap.innerHTML = ""; cap.dataset.k = ""; return 0; }
-    cap.style.textAlign = c.align || "center"; cap.style.paddingLeft = c.align === "left" ? "110px" : "0";
-    const scrim = $("#scrim").style; scrim.webkitMaskImage = scrim.maskImage = c.align === "left" ? "linear-gradient(90deg, #000 40%, transparent 58%)" : "none";
-    if (cap.dataset.k !== String(c.t0)) {
-      // split into words but keep spans intact
-      const tmp = document.createElement("div"); tmp.innerHTML = c.html;
-      const words = [];
-      tmp.childNodes.forEach(n => {
-        if (n.nodeType === 3) n.textContent.split(/\s+/).filter(Boolean).forEach(w => words.push(esc(w)));
-        else words.push(n.outerHTML);
-      });
-      // re-glue punctuation that follows a span (". " after </span>)
-      const merged = [];
-      for (const w of words) { if (/^[.,!?]+$/.test(w.replace(/<[^>]+>/g, "")) && merged.length) merged[merged.length - 1] += w; else merged.push(w); }
-      cap.innerHTML = merged.map(w => `<span class="w">${w}</span>`).join("");
-      cap.dataset.k = String(c.t0);
-    }
-    const ws = [...cap.querySelectorAll(".w")];
-    const out = eout(seg(t, c.t1, c.t1 + 0.22));
-    ws.forEach((w, i) => {
-      const p = eoutQuint(seg(t, c.t0 + i * 0.055, c.t0 + i * 0.055 + 0.34));
-      w.style.opacity = String(p * (1 - out));
-      w.style.transform = `translateY(${lerp(26, 0, p) - out * 10}px)`;
-      w.style.filter = p < 0.999 ? `blur(${lerp(8, 0, p).toFixed(2)}px)` : "none";
-    });
-    return Math.max(eout(seg(t, c.t0, c.t0 + 0.3)) * (1 - out), 0);
-  }
-
-  function setKeys(t) {
-    const k = KEYS.find(k => t >= k.t0 && t < k.t1);
-    const el = $("#keys");
-    if (!k) { el.style.opacity = "0"; el.dataset.k = ""; return 0; }
-    if (el.dataset.k !== String(k.t0)) {
-      el.innerHTML = k.keys.map((x, i) => (i ? `<span class="plus">+</span>` : "") + `<div class="k">${x}</div>`).join("");
-      el.dataset.k = String(k.t0);
-    }
-    const pin = eoutQuint(seg(t, k.t0, k.t0 + 0.25)), pout = eout(seg(t, k.t1 - 0.22, k.t1));
-    const a = pin * (1 - pout);
-    el.style.opacity = String(a);
-    el.style.transform = `translateY(${lerp(30, 0, pin) + pout * 12}px) scale(${lerp(0.92, 1, pin)})`;
-    const down = t >= k.down && t < k.down + 0.28;
-    el.querySelectorAll(".k").forEach(kk => {
-      kk.classList.toggle("down", down);
-      kk.style.transform = down ? "translateY(6px)" : "none";
-    });
-    return a;
-  }
-
-  function breathe(st, t) {
-    // AgentsOverlay: waiting 1 -> .38 over 850ms and back; working 1 -> .50 over 1150ms and back (InOutSine)
-    if (st === "waiting") { const ph = (t % 1.7) / 1.7; return 1 - (1 - 0.38) * (0.5 - 0.5 * Math.cos(2 * Math.PI * ph)); }
-    if (st === "working") { const ph = ((t + 0.4) % 2.3) / 2.3; return 1 - 0.5 * (0.5 - 0.5 * Math.cos(2 * Math.PI * ph)); }
-    return 1;
-  }
-
-  let lastWs = null;
-  window.__setTime = function (t, opts = {}) {
-    // Camera
-    const cam = opts.camera || camAt(t);
-    let tx = cam.sx - cam.k * cam.fx, ty = cam.sy - cam.k * cam.fy;
-    // never show anything outside the desktop
-    if (cam.k >= 1) { tx = clamp(tx, W - cam.k * W, 0); ty = clamp(ty, H - cam.k * H, 0); }
-    $("#camera").style.transform = `translate(${tx.toFixed(3)}px, ${ty.toFixed(3)}px) scale(${cam.k.toFixed(5)})`;
-
-    // Workspaces
-    const ws = opts.ws ? { from: opts.ws, to: opts.ws, p: 1, dir: 1, blur: 0 } : wsState(t);
-    for (const n of WS_ORDER) {
-      const el = wsEls[n];
-      if (ws.p >= 1 ? n === ws.to : (n === ws.from || n === ws.to)) {
-        el.style.visibility = "visible";
-        const off = n === ws.to ? (1 - ws.p) * W * ws.dir : -ws.p * W * ws.dir;
-        el.style.transform = off ? `translateX(${off.toFixed(2)}px)` : "none";
-      } else { el.style.visibility = "hidden"; }
-    }
-    const wsWrap = $("#workspaces");
-    if (ws.blur > 0.4) { $("#mblurStd").setAttribute("stdDeviation", `${ws.blur.toFixed(2)} 0`); wsWrap.style.filter = "url(#mblur)"; }
-    else wsWrap.style.filter = "none";
-    const activeWs = ws.p < 0.5 ? ws.from : ws.to;
-    for (const n of WS_ORDER) wsBtns[n].classList.toggle("on", n === activeWs);
-
-    // T3 spinner breathing
-    const spin = $("#t3spin"); if (spin) spin.style.opacity = String(breathe("working", t));
-
-    // Clock 14:07 -> 14:12
-    let mmA = CLOCK.from, mmB = CLOCK.from, cp = 0;
-    if (!opts.still && t >= CLOCK.t0) {
-      const i = Math.min(Math.floor((t - CLOCK.t0) / CLOCK.step), CLOCK.to - CLOCK.from);
-      const frac = i >= CLOCK.to - CLOCK.from ? 1 : seg(t - CLOCK.t0 - i * CLOCK.step, 0, CLOCK.step * 0.7);
-      mmA = CLOCK.from + i; mmB = Math.min(CLOCK.to, mmA + 1); cp = mmA === mmB ? 0 : eout(frac);
-      if (mmA === CLOCK.to) cp = 0;
-    }
-    if (!opts.still && t >= 22.0) { mmA = CLOCK.to; mmB = CLOCK.to; cp = 0; }
-    const pad = n => String(n).padStart(2, "0");
-    $("#mmA").textContent = pad(mmA); $("#mmB").textContent = pad(mmB);
-    $("#mmA").style.transform = `translateY(${-20 * cp}px)`; $("#mmA").style.opacity = String(1 - cp);
-    $("#mmB").style.transform = `translateY(${20 * (1 - cp)}px)`; $("#mmB").style.opacity = String(cp);
-    $("#clock").style.color = (t > CLOCK.t0 && t < CLOCK.t0 + 1.0) ? "#ffffff" : "";
-
-    // Waybar pill segments: highlight one at a time during 2.9-4.7, then all
-    const segT = [[2.95, 3.55], [3.55, 4.15], [4.15, 4.75]];
-    const segEls = ["#segUrg", "#segRun", "#segDone"].map(s => $(s));
-    const segCols = ["251,191,36", "96,165,250", "110,231,183"];
-    let anySeg = false;
-    segEls.forEach((s, i) => {
-      const [a, b] = segT[i];
-      const on = !opts.still && t >= a && t < 4.75;
-      const cur = t >= a && t < b;
-      if (on) anySeg = true;
-      const hlv = on ? (cur ? 1 : 0.35) * eout(seg(t, a, a + 0.15)) * (1 - eout(seg(t, 4.6, 4.75))) : 0;
-      const h = s.querySelector(".hl");
-      h.style.opacity = String(hlv);
-      h.style.background = `rgba(${segCols[i]},0.22)`;
-      h.style.boxShadow = `0 0 0 1px rgba(${segCols[i]},0.7)`;
-      s.style.color = on ? `rgb(${segCols[i]})` : "";
-    });
-    // Seg labels (screen space under each segment)
-    const sl = [...document.querySelectorAll("#seglabels .sl")];
-    sl.forEach((el, i) => {
-      const [a] = segT[i];
-      const p = opts.still ? 0 : eoutQuint(seg(t, a, a + 0.3)) * (1 - eout(seg(t, 4.55, 4.8)));
-      const sR = A.segs[i];
-      const x = tx + cam.k * sR.x, y = ty + cam.k * (sR.t + sR.h) + 18;
-      el.querySelector(".tick").style.height = (34 + i * 64) + "px";
-      el.style.left = x + "px"; el.style.top = (y + lerp(16, 0, p)) + "px"; el.style.opacity = String(p);
-    });
-    // Final settle 1! · 3 · ✓2 -> 3 · ✓3
-    const sw = opts.still ? 0 : eout(seg(t, PILL_SWAP, PILL_SWAP + 0.25));
-    $("#pillA").style.opacity = String(1 - sw);
-    $("#pillB").style.opacity = String(sw);
-    const bump = opts.still ? 0 : Math.sin(Math.PI * seg(t, PILL_SWAP, PILL_SWAP + 0.35)) * 0.08;
-    $("#agents").style.transform = `scale(${1 + bump})`;
-
-    // Drawer
-    const dr = opts.drawer != null ? { open: opts.drawer ? 1 : 0, y: 0, press: opts.press || null } : drawerState(t);
-    const drawer = $("#drawer");
-    drawer.style.opacity = String(dr.open);
-    drawer.style.transform = `translateY(${dr.y.toFixed(2)}px)`;
-    const selSlot = (dr.press || 1);
-    rows.forEach(r => {
-      const slot = +r.dataset.slot;
-      r.classList.toggle("sel", slot === selSlot);
-      r.querySelector(".kc span")?.classList.toggle("press", dr.press === slot);
-      const dot = r.querySelector(".dot");
-      dot.style.opacity = String(dr.open > 0 ? breathe(r.dataset.status, t) : 1);
-    });
-    // Group sweeps
-    for (const s of SWEEPS) {
-      const g = groups[s.group]; if (!g) continue;
-      const on = !opts.still && t >= s.t0 && t < s.t1;
-      const p = seg(t, s.t0, s.t1);
-      const a = on ? Math.sin(Math.PI * p) : 0;
-      g.sw.style.opacity = String(a);
-      g.sw.style.boxShadow = `inset 0 0 0 1px rgba(${s.color},${0.55 * a})`;
-      g.sw.style.background = `rgba(${s.color},${0.07 * a})`;
-      const i = g.sw.querySelector("i");
-      i.style.left = `${lerp(-50, 105, eio(p))}%`;
-      i.style.background = `linear-gradient(90deg, transparent, rgba(${s.color},0.16), transparent)`;
-      if (g.hdr) g.hdr.style.textShadow = on ? `0 0 ${12 * a}px rgba(${s.color},0.9)` : "none";
-      if (g.hdr && s.group !== "urgent") g.hdr.style.color = on && a > 0.2 ? `rgb(${s.color})` : "";
-    }
-
-    // Toast
-    const toast = $("#toast");
-    let tIn = opts.toast ? 1 : eout(seg(t, TOAST.tIn, TOAST.tIn + 0.24));
-    let tOut = opts.toast ? 0 : ein(seg(t, TOAST.tOut, TOAST.tOut + 0.15));
-    const tv = t >= TOAST.tIn && t < TOAST.tOut + 0.2 || opts.toast;
-    toast.style.opacity = tv ? String(tIn * (1 - tOut)) : "0";
-    toast.style.transform = `translateX(${(28 * (1 - tIn) + 28 * tOut).toFixed(2)}px)`;
-    const hovered = opts.toast === "hover" || (!opts.toast && t >= TOAST.hover && t < TOAST.tOut + 0.2);
-    toast.classList.toggle("hover", !!hovered);
-    const elapsed = opts.toast ? 2.1 : clamp(Math.min(t, TOAST.hover) - TOAST.tIn, 0, TOAST.timeout);
-    $("#toastProg").style.width = `${(1 - elapsed / TOAST.timeout) * 100}%`;
-
-    // Mouse cursor (world space)
-    const mouse = $("#mouse"), rip = $("#ripple");
-    const hoverPt = { x: A.toast.x + 70, y: A.toast.y + 6 };
-    if (opts.cursor || (t >= 19.95 && t < 21.55)) {
-      const p = opts.cursor ? 1 : eio(seg(t, 20.05, 20.70));
-      const start = { x: A.toast.x - 330, y: A.toast.y - 260 };
-      const arc = Math.sin(Math.PI * p) * 40;
-      const x = lerp(start.x, hoverPt.x, p), y = lerp(start.y, hoverPt.y, p) - arc;
-      const press = !opts.cursor && t >= TOAST.click && t < TOAST.click + 0.12;
-      mouse.style.opacity = opts.cursor ? "1" : String(eout(seg(t, 19.95, 20.15)) * (1 - eout(seg(t, 21.35, 21.55))));
-      mouse.style.transform = `translate(${x - 3}px, ${y - 2}px) scale(${press ? 0.86 : 1})`;
-      const rp = seg(t, TOAST.click, TOAST.click + 0.4);
-      rip.style.opacity = !opts.cursor && t >= TOAST.click && rp < 1 ? String(1 - rp) : "0";
-      const rs = lerp(6, 46, eout(rp));
-      rip.style.width = rip.style.height = rs + "px";
-      rip.style.left = (hoverPt.x - rs / 2) + "px"; rip.style.top = (hoverPt.y - rs / 2) + "px";
-    } else { mouse.style.opacity = "0"; rip.style.opacity = "0"; }
-
-    // Screen-space overlays
-    const capA = opts.still ? 0 : setCaption(t);
-    const keyA = opts.still ? 0 : setKeys(t);
-    if (opts.still) { $("#caption").innerHTML = ""; $("#keys").style.opacity = "0"; }
-    $("#scrim").style.opacity = String(Math.max(capA, keyA * 0.8));
-    const ec = opts.still ? 0 : Math.max(1 - eout(seg(t, 0, END.fadeOutEnd)), eio(seg(t, END.fadeIn0, END.fadeIn1)));
-    $("#endcard").style.opacity = String(ec);
-    const ecIn = eoutQuint(seg(t, END.fadeIn0 + 0.05, END.fadeIn1 + 0.2));
-    $("#endcard").style.transform = t > 12 ? `scale(${lerp(1.04, 1, ecIn)})` : "none";
-    return true;
-  };
-
-  window.__duration = 24;
-})();
+  const cam = camera(t);
+  $("cam").style.transform = `translate(${cam.tx}px, ${cam.ty}px) scale(${cam.k})`;
+  renderCursor(t, cam);
+  renderKeys(t);
+  renderCaption(t);
+  renderEnd(t);
+  return cam;
+};
+window.__duration = DUR;
 </script>
 </body>
 </html>

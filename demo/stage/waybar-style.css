@@ -1,0 +1,28 @@
+/* Demo Waybar theme (Warm Graphite). director.mjs appends ../../waybar/style.css
+   after this file, so #custom-agents is styled by the real Swarmbar rules. */
+@define-color base     #161513;
+@define-color text     #f4f1ea;
+@define-color overlay0 #77726a;
+@define-color overlay2 #c2bcb0;
+@define-color yellow   #ffb02e;
+@define-color teal     #7fd4c1;
+@define-color sky      #82b1ff;
+@define-color green    #6dd492;
+
+* {
+  font-family: "BlexMono Nerd Font", "Adwaita Sans", sans-serif;
+  font-size: 14px;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+
+window#waybar {
+  background: @base;
+  color: @text;
+  border-bottom: 1px solid #23211e;
+}
+
+#custom-ws { padding: 0 6px 0 14px; }
+#custom-net { color: @overlay2; padding: 0 14px; }
+#custom-clock { color: @text; font-weight: 600; padding: 0 18px 0 6px; }

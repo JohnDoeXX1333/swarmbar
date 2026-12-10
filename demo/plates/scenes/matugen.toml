@@ -1,0 +1,7 @@
+# Wallpaper theme for the demo stage. Run from demo/plates:
+#   python3 scenes/wallpaper.py   (writes the wallpaper)
+#   matugen image wallpaper.png -c scenes/matugen.toml -m dark --prefer saturation
+[config]
+[templates.swarmbar]
+input_path = 'scenes/theme-template.json'
+output_path = 'theme.json'
