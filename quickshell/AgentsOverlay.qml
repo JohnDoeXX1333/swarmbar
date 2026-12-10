@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Io
@@ -29,6 +29,30 @@ Scope {
     ListModel { id: visibleModel }
     property var allActiveItems: ([])
     property var allIdleItems: ([])
+    // Agents currently blocked (waiting or error), used to retire their sticky toasts
+    property var attentionIds: ({})
+
+    // Panel geometry. The window is larger than the card so the drop shadow has room;
+    // the input mask keeps the shadow margin click-through.
+    readonly property int panelWidth: 472
+    readonly property int padX: 28
+    readonly property int padTop: 6
+    readonly property int padBottom: 40
+
+    // Header filter segments, also the at-a-glance status summary
+    readonly property var segments: {
+        const s = []
+        const u = waitingCount + errorCount
+        if (u > 0) s.push({ key: "waiting", n: u, label: "needs input", st: "waiting" })
+        if (workingCount > 0) s.push({ key: "working", n: workingCount, label: "running", st: "working" })
+        if (doneCount > 0) s.push({ key: "done", n: doneCount, label: "ready", st: "done" })
+        if (idleCount > 0) s.push({ key: "idle", n: idleCount, label: "idle", st: "idle" })
+        return s
+    }
+
+    function resolveToast(agentId) {
+        if (agentId) agentsScope.agentNudge("", "", "", "resolve", 0, agentId)
+    }
 
     function toggle() {
         if (open) {
@@ -39,6 +63,7 @@ Scope {
             searchQuery = ""
             if (searchInput) searchInput.text = ""
             selectedIndex = 0
+            listFlick.contentY = 0
             refreshNow()
             open = true
             navFocusTimer.restart()
@@ -89,6 +114,7 @@ Scope {
         actionProc.command = ["python3", helperPath, "ack", agentId]
         actionProc.running = false
         actionProc.running = true
+        resolveToast(agentId)
         refreshSoon.restart()
     }
 
@@ -96,6 +122,7 @@ Scope {
         actionProc.command = ["python3", helperPath, "ack-all"]
         actionProc.running = false
         actionProc.running = true
+        for (const id in attentionIds) resolveToast(id)
         refreshSoon.restart()
     }
 
@@ -123,14 +150,15 @@ Scope {
     }
 
     function ensureSelectedVisible() {
-        const rowH = 48
-        const yTop = selectedIndex * rowH
-        const yBot = yTop + rowH + 20
-        if (yTop < listFlick.contentY) {
-            listFlick.contentY = Math.max(0, yTop - 8)
+        const it = rowRepeater.itemAt(selectedIndex)
+        if (!it) return
+        const yTop = it.y
+        const yBot = it.y + it.height
+        const maxY = Math.max(0, listFlick.contentHeight - listFlick.height)
+        if (selectedIndex === 0 || yTop < listFlick.contentY) {
+            listFlick.contentY = selectedIndex === 0 ? 0 : Math.max(0, yTop - 6)
         } else if (yBot > listFlick.contentY + listFlick.height) {
-            const maxY = Math.max(0, listFlick.contentHeight - listFlick.height)
-            listFlick.contentY = Math.min(maxY, yBot - listFlick.height + 16)
+            listFlick.contentY = Math.min(maxY, yBot - listFlick.height + 6)
         }
     }
 
@@ -158,15 +186,6 @@ Scope {
         }
     }
 
-    // Restrained semantic colors only; everything else stays neutral zinc/graphite
-    function dotColor(st) {
-        if (st === "waiting") return "#eab308"
-        if (st === "error") return "#ef4444"
-        if (st === "working") return "#d4d4d8"
-        if (st === "done") return "#4ade80"
-        return "#52525b"
-    }
-
     function sectionTitle(st) {
         if (st === "waiting" || st === "error") return "Needs input"
         if (st === "working") return "Running"
@@ -180,13 +199,7 @@ Scope {
     }
 
     function kindLabel(k) {
-        if (k === "t3") return "T3"
-        if (k === "claude") return "Claude"
-        if (k === "omp") return "OMP"
-        if (k === "agy") return "Agy"
-        if (k === "herdr") return "Herdr"
-        if (k === "codex") return "Codex"
-        return (k || "Agent")
+        return Swarm.toolLabel(k)
     }
 
     function matchesSearch(item, tokens) {
@@ -249,9 +262,8 @@ Scope {
             sourceList = allActiveItems
         }
 
-        const out = []
-        let prevSec = ""
-        let slot = 0
+        const kept = []
+        const secCounts = {}
         for (let i = 0; i < sourceList.length; i++) {
             const a = sourceList[i]
             if (!isSearching) {
@@ -262,7 +274,16 @@ Scope {
             } else {
                 if (!matchesSearch(a, tokens)) continue
             }
+            kept.push(a)
+            const k = sectionKey(a.status)
+            secCounts[k] = (secCounts[k] || 0) + 1
+        }
 
+        const out = []
+        let prevSec = ""
+        let slot = 0
+        for (let i = 0; i < kept.length; i++) {
+            const a = kept[i]
             const sec = sectionKey(a.status)
             const showHeader = ((activeFilter === "all" || isSearching) && sec !== prevSec)
             prevSec = sec
@@ -279,6 +300,7 @@ Scope {
                 age: a.age,
                 showHeader: showHeader,
                 headerText: sectionTitle(a.status),
+                headerCount: secCounts[sec] || 0,
                 slotNum: slot
             })
         }
@@ -304,9 +326,11 @@ Scope {
             const activeArr = []
             const idleArr = []
 
+            const nowAttention = {}
             const arr = d.agents || []
             for (let i = 0; i < arr.length; i++) {
                 const a = arr[i]
+                if (a.status === "waiting" || a.status === "error") nowAttention[a.id || ""] = true
                 const item = {
                     agentId: a.id || "",
                     source: a.source || "",
@@ -328,6 +352,12 @@ Scope {
             allActiveItems = activeArr
             allIdleItems = idleArr
             rebuildVisible()
+
+            // An agent that stopped being blocked retires its sticky toast
+            for (const oldId in attentionIds) {
+                if (!nowAttention[oldId]) resolveToast(oldId)
+            }
+            attentionIds = nowAttention
 
             const nudges = d.nudges || []
             for (let j = 0; j < nudges.length; j++) {
@@ -401,6 +431,67 @@ Scope {
         onTriggered: searchInput.forceActiveFocus()
     }
 
+    // Keycap: one flat cap, vector glyph and/or mono label
+    component Keycap: Rectangle {
+        property string label: ""
+        property string glyph: ""
+        property color ink: Swarm.textSub
+        property color cap: Swarm.raised
+        property color edge: Swarm.line
+        implicitHeight: 18
+        implicitWidth: Math.max(18, capRow.implicitWidth + 10)
+        radius: 4
+        color: cap
+        border.width: 1
+        border.color: edge
+        Row {
+            id: capRow
+            anchors.centerIn: parent
+            spacing: 3
+            SwarmGlyph {
+                visible: glyph.length > 0
+                anchors.verticalCenter: parent.verticalCenter
+                name: glyph.length > 0 ? glyph : "agent"
+                size: 10
+                stroke: 1.3
+                color: ink
+            }
+            Text {
+                visible: label.length > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: label
+                font.family: Theme.fontMono
+                font.pixelSize: 10
+                font.weight: Font.Medium
+                color: ink
+            }
+        }
+    }
+
+    // Footer hint: keycap(s) followed by a quiet verb
+    component Hint: Row {
+        property string label: ""
+        property string glyph: ""
+        property string verb: ""
+        spacing: 5
+        Keycap {
+            anchors.verticalCenter: parent.verticalCenter
+            label: parent.label
+            glyph: parent.glyph
+            implicitHeight: 16
+            cap: Swarm.base
+            ink: Swarm.textDim
+            edge: Swarm.lineSoft
+        }
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            text: verb
+            font.family: Theme.fontSans
+            font.pixelSize: 11
+            color: Swarm.textFaint
+        }
+    }
+
     PanelWindow {
         id: agentsWindow
 
@@ -410,12 +501,15 @@ Scope {
         WlrLayershell.keyboardFocus: agentsScope.open ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
 
         anchors { top: true }
-        margins { top: 44 }
+        margins { top: 44 - agentsScope.padTop }
 
-        implicitWidth: 456
-        implicitHeight: Math.min(560, Math.max(150, panelCard.height))
+        implicitWidth: agentsScope.panelWidth + agentsScope.padX * 2
+        implicitHeight: Math.min(620, Math.max(150, panelCard.height)) + agentsScope.padTop + agentsScope.padBottom
         color: "transparent"
         visible: agentsScope.open || panelCard.opacity > 0.01
+
+        // Only the card takes input; the shadow margin stays click-through
+        mask: Region { item: panelCard }
 
         Item {
             id: rootNav
@@ -456,18 +550,26 @@ Scope {
                 }
             }
 
-            // Pure neutral graphite surface (zero navy tint, zero gradients, zero corner blur halo)
+            // Soft ambient shadow: real elevation instead of a glow or a blur halo
+            RectangularShadow {
+                anchors.fill: panelCard
+                radius: panelCard.radius
+                blur: 30
+                spread: -3
+                offset.y: 10
+                color: "#a6000000"
+                opacity: panelCard.opacity
+            }
+
             Rectangle {
                 id: panelCard
-                width: 456
-                height: Math.min(560, mainCol.implicitHeight + 2)
+                x: agentsScope.padX
+                width: agentsScope.panelWidth
+                height: Math.min(620, mainCol.implicitHeight)
                 radius: 12
-                clip: true
-                color: "#111113"
-                border.width: 1
-                border.color: "#27272a"
+                color: Swarm.base
 
-                y: agentsScope.open ? 0 : -6
+                y: agentsScope.padTop + (agentsScope.open ? 0 : -6)
                 opacity: agentsScope.open ? 1.0 : 0.0
 
                 Behavior on y { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
@@ -480,56 +582,109 @@ Scope {
                     anchors.top: parent.top
                     spacing: 0
 
-                    // ── Single-line Header (or Inline Search) ──
+                    // ── Header: status summary that doubles as the filter bar, or inline search ──
                     Item {
                         Layout.fillWidth: true
-                        implicitHeight: 42
+                        implicitHeight: 44
 
                         RowLayout {
                             visible: !agentsScope.searchOpen
                             anchors.fill: parent
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 12
-                            spacing: 8
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 10
+                            spacing: 6
 
                             Text {
-                                text: {
-                                    const parts = []
-                                    const u = agentsScope.waitingCount + agentsScope.errorCount
-                                    if (u > 0) parts.push(u + " waiting")
-                                    if (agentsScope.workingCount > 0) parts.push(agentsScope.workingCount + " running")
-                                    if (agentsScope.doneCount > 0) parts.push(agentsScope.doneCount + " ready")
-                                    return parts.length > 0 ? parts.join(" · ") : "All quiet"
-                                }
+                                visible: agentsScope.segments.length === 0
+                                text: "All quiet"
                                 font.family: Theme.fontSans
                                 font.pixelSize: 13
                                 font.weight: Font.DemiBold
-                                color: (agentsScope.waitingCount + agentsScope.errorCount) > 0 ? "#facc15" : "#f4f4f5"
+                                color: Swarm.text
                             }
 
-                            Text {
-                                visible: agentsScope.idleCount > 0
-                                text: "· " + agentsScope.idleCount + " idle"
-                                font.family: Theme.fontSans
-                                font.pixelSize: 12
-                                color: "#71717a"
+                            Row {
+                                Layout.fillHeight: true
+                                spacing: 16
+
+                                Repeater {
+                                    model: agentsScope.segments
+
+                                    delegate: Item {
+                                        required property var modelData
+                                        readonly property bool active: agentsScope.activeFilter === modelData.key
+                                        readonly property bool dimmed: agentsScope.activeFilter !== "all" && !active
+                                        readonly property color hue: Swarm.statusColor(modelData.st)
+                                        readonly property bool loud: modelData.key === "waiting"
+                                        width: segRow.implicitWidth
+                                        height: parent.height
+                                        opacity: dimmed && !segM.containsMouse ? 0.5 : 1.0
+                                        Behavior on opacity { NumberAnimation { duration: 110 } }
+
+                                        Row {
+                                            id: segRow
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 6
+                                            Rectangle {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 7; height: 7; radius: 4
+                                                color: hue
+                                            }
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.n
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 13
+                                                font.weight: Font.DemiBold
+                                                color: loud ? hue : (modelData.key === "idle" ? Swarm.textSub : Swarm.text)
+                                            }
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.label
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 13
+                                                font.weight: loud ? Font.DemiBold : Font.Normal
+                                                color: loud ? hue : ((active || segM.containsMouse) ? Swarm.text : Swarm.textSub)
+                                            }
+                                        }
+
+                                        // Active filter marker sits on the header divider
+                                        Rectangle {
+                                            visible: active
+                                            anchors.bottom: parent.bottom
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            height: 2
+                                            radius: 1
+                                            color: hue
+                                        }
+
+                                        MouseArea {
+                                            id: segM
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: agentsScope.setFilter(active ? "all" : modelData.key)
+                                        }
+                                    }
+                                }
                             }
 
                             Item { Layout.fillWidth: true }
 
                             Rectangle {
                                 visible: (agentsScope.waitingCount + agentsScope.errorCount + agentsScope.doneCount) > 0
-                                radius: 5
-                                color: clearHover.containsMouse ? "#27272a" : "transparent"
-                                implicitHeight: 22
-                                implicitWidth: clearTxt.implicitWidth + 10
+                                radius: 6
+                                color: clearHover.containsMouse ? Swarm.raised : "transparent"
+                                implicitHeight: 24
+                                implicitWidth: clearTxt.implicitWidth + 14
                                 Text {
                                     id: clearTxt
                                     anchors.centerIn: parent
                                     text: "Clear"
                                     font.family: Theme.fontSans
-                                    font.pixelSize: 11
-                                    color: clearHover.containsMouse ? "#f4f4f5" : "#a1a1aa"
+                                    font.pixelSize: 12
+                                    color: clearHover.containsMouse ? Swarm.text : Swarm.textDim
                                 }
                                 MouseArea {
                                     id: clearHover
@@ -541,18 +696,31 @@ Scope {
                             }
 
                             Rectangle {
-                                radius: 5
-                                color: searchTrigM.containsMouse ? "#27272a" : "#18181b"
+                                radius: 6
+                                color: searchTrigM.containsMouse ? Swarm.raisedHi : Swarm.raised
                                 border.width: 1
-                                border.color: "#2e2e33"
-                                implicitHeight: 22
-                                implicitWidth: searchTrigRow.implicitWidth + 12
-                                RowLayout {
+                                border.color: Swarm.line
+                                implicitHeight: 24
+                                implicitWidth: searchTrigRow.implicitWidth + 16
+                                Row {
                                     id: searchTrigRow
                                     anchors.centerIn: parent
-                                    spacing: 4
-                                    Text { text: "󰍉"; font.family: Theme.fontMono; font.pixelSize: 10; color: "#71717a" }
-                                    Text { text: "/"; font.family: Theme.fontMono; font.pixelSize: 10; color: "#a1a1aa" }
+                                    spacing: 6
+                                    SwarmGlyph {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        name: "search"
+                                        size: 12
+                                        stroke: 1.4
+                                        color: Swarm.textSub
+                                    }
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "/"
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        color: Swarm.textDim
+                                    }
                                 }
                                 MouseArea {
                                     id: searchTrigM
@@ -564,19 +732,19 @@ Scope {
                             }
                         }
 
-                        // Inline Search Input
+                        // Inline search input
                         RowLayout {
                             visible: agentsScope.searchOpen
                             anchors.fill: parent
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 12
-                            spacing: 8
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 10
+                            spacing: 10
 
-                            Text {
-                                text: "󰍉"
-                                font.family: Theme.fontMono
-                                font.pixelSize: 12
-                                color: "#a1a1aa"
+                            SwarmGlyph {
+                                name: "search"
+                                size: 14
+                                stroke: 1.5
+                                color: Swarm.textSub
                             }
 
                             Item {
@@ -586,10 +754,10 @@ Scope {
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
                                     visible: searchInput.text.length === 0
-                                    text: "Search " + agentsScope.totalCount + " sessions..."
+                                    text: "Search " + agentsScope.totalCount + " sessions, active and idle"
                                     font.family: Theme.fontSans
                                     font.pixelSize: 13
-                                    color: "#71717a"
+                                    color: Swarm.textFaint
                                 }
 
                                 TextInput {
@@ -598,8 +766,9 @@ Scope {
                                     verticalAlignment: TextInput.AlignVCenter
                                     font.family: Theme.fontSans
                                     font.pixelSize: 13
-                                    color: "#f4f4f5"
-                                    selectionColor: "#3f3f46"
+                                    color: Swarm.text
+                                    selectionColor: Swarm.raisedHi
+                                    selectedTextColor: Swarm.text
                                     clip: true
 
                                     onTextChanged: {
@@ -626,18 +795,19 @@ Scope {
                                 }
                             }
 
-                            Rectangle {
-                                radius: 5
-                                color: closeSearchM.containsMouse ? "#27272a" : "transparent"
-                                implicitWidth: 22
-                                implicitHeight: 22
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "×"
-                                    font.family: Theme.fontSans
-                                    font.pixelSize: 14
-                                    color: "#a1a1aa"
-                                }
+                            Text {
+                                visible: searchInput.text.length > 0
+                                text: visibleModel.count + (visibleModel.count === 1 ? " match" : " matches")
+                                font.family: Theme.fontMono
+                                font.pixelSize: 10
+                                color: Swarm.textDim
+                            }
+
+                            Keycap {
+                                label: "esc"
+                                implicitHeight: 20
+                                ink: closeSearchM.containsMouse ? Swarm.text : Swarm.textDim
+                                cap: closeSearchM.containsMouse ? Swarm.raisedHi : Swarm.raised
                                 MouseArea {
                                     id: closeSearchM
                                     anchors.fill: parent
@@ -651,14 +821,14 @@ Scope {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 1
-                        color: "#222226"
+                        implicitHeight: 1
+                        color: Swarm.lineSoft
                     }
 
-                    // ── Session List ──
+                    // ── Session list ──
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.min(430, listCol.implicitHeight + 12)
+                        Layout.preferredHeight: Math.min(516, listCol.implicitHeight + 14)
                         clip: true
 
                         Flickable {
@@ -668,9 +838,11 @@ Scope {
                             anchors.rightMargin: 8
                             anchors.topMargin: 6
                             anchors.bottomMargin: 6
-                            contentHeight: listCol.implicitHeight + 8
+                            contentHeight: listCol.implicitHeight + 2
                             clip: true
                             boundsBehavior: Flickable.StopAtBounds
+
+                            Behavior on contentY { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
 
                             ColumnLayout {
                                 id: listCol
@@ -680,10 +852,10 @@ Scope {
                                 Item {
                                     visible: visibleModel.count === 0
                                     Layout.fillWidth: true
-                                    implicitHeight: 68
+                                    implicitHeight: 72
                                     ColumnLayout {
                                         anchors.centerIn: parent
-                                        spacing: 3
+                                        spacing: 4
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
                                             text: agentsScope.searchQuery.trim().length > 0
@@ -692,164 +864,80 @@ Scope {
                                             font.family: Theme.fontSans
                                             font.pixelSize: 13
                                             font.weight: Font.Medium
-                                            color: "#e4e4e7"
+                                            color: Swarm.text
                                         }
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
                                             text: agentsScope.idleCount > 0
-                                                ? ("Press / to search " + agentsScope.idleCount + " idle sessions or Tab for Idle")
+                                                ? ("Press / to search " + agentsScope.idleCount + " idle sessions, or Tab for Idle")
                                                 : "Claude, OMP, and T3 sessions appear here"
                                             font.family: Theme.fontSans
                                             font.pixelSize: 11
-                                            color: "#71717a"
+                                            color: Swarm.textDim
                                         }
                                     }
                                 }
 
                                 Repeater {
+                                    id: rowRepeater
                                     model: visibleModel
                                     delegate: ColumnLayout {
+                                        id: rowWrap
                                         Layout.fillWidth: true
                                         spacing: 2
 
                                         property bool isUrgent: model.status === "waiting" || model.status === "error"
                                         property bool isSelected: index === agentsScope.selectedIndex
+                                        property color hue: Swarm.statusColor(model.status)
 
-                                        Text {
-                                            visible: model.showHeader && !isUrgent
-                                            Layout.leftMargin: 8
-                                            Layout.topMargin: index === 0 ? 3 : 9
-                                            Layout.bottomMargin: 2
-                                            text: model.headerText
-                                            font.family: Theme.fontSans
-                                            font.pixelSize: 11
-                                            font.weight: Font.Medium
-                                            color: "#71717a"
-                                        }
-
-                                        // ── Blocked / Needs Input Callout (warm neutral amber, crisp, zero gradient) ──
-                                        Rectangle {
-                                            visible: isUrgent
+                                        // Section header: semantic hue + count
+                                        RowLayout {
+                                            visible: model.showHeader
                                             Layout.fillWidth: true
-                                            Layout.topMargin: index === 0 ? 2 : 4
-                                            implicitHeight: urgCol.implicitHeight + 16
-                                            radius: 8
-                                            color: urgM.containsMouse ? "#211c11" : "#1a160e"
-                                            border.width: 1
-                                            border.color: (urgM.containsMouse || isSelected) ? "#a16207" : "#423315"
-
-                                            MouseArea {
-                                                id: urgM
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onEntered: agentsScope.selectedIndex = index
-                                                onClicked: agentsScope.focusAgent(model.agentId)
+                                            Layout.leftMargin: 9
+                                            Layout.rightMargin: 9
+                                            Layout.topMargin: index === 0 ? 4 : 10
+                                            Layout.bottomMargin: 3
+                                            spacing: 6
+                                            Text {
+                                                text: model.headerText
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                                color: model.status === "idle" ? Swarm.textDim : Swarm.mix(rowWrap.hue, Swarm.textSub, rowWrap.isUrgent ? 0.0 : 0.25)
                                             }
-
-                                            ColumnLayout {
-                                                id: urgCol
-                                                anchors.left: parent.left
-                                                anchors.right: parent.right
-                                                anchors.top: parent.top
-                                                anchors.margins: 8
-                                                spacing: 7
-
-                                                RowLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 8
-
-                                                    Rectangle { width: 7; height: 7; radius: 4; color: model.status === "error" ? "#ef4444" : "#eab308" }
-
-                                                    ColumnLayout {
-                                                        Layout.fillWidth: true
-                                                        spacing: 1
-                                                        Text {
-                                                            Layout.fillWidth: true
-                                                            text: model.title
-                                                            elide: Text.ElideRight
-                                                            font.family: Theme.fontSans
-                                                            font.pixelSize: 13
-                                                            font.weight: Font.DemiBold
-                                                            color: "#fafafa"
-                                                        }
-                                                        Text {
-                                                            text: agentsScope.kindLabel(model.kind) + (model.workspace > 0 ? (" · WS " + model.workspace) : "") + " · " + model.age
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 10
-                                                            color: "#ca8a04"
-                                                        }
-                                                    }
-
-                                                    Rectangle {
-                                                        visible: model.slotNum <= 9
-                                                        width: 20; height: 20; radius: 4
-                                                        color: "#292212"
-                                                        border.width: 1
-                                                        border.color: "#715318"
-                                                        Text {
-                                                            anchors.centerIn: parent
-                                                            text: String(model.slotNum)
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 10
-                                                            font.weight: Font.Bold
-                                                            color: "#facc15"
-                                                        }
-                                                    }
-                                                }
-
-                                                RowLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 6
-                                                    Rectangle {
-                                                        Layout.fillWidth: true
-                                                        implicitHeight: 26
-                                                        radius: 5
-                                                        color: "#111113"
-                                                        border.width: 1
-                                                        border.color: "#2e2615"
-                                                        Text {
-                                                            anchors.verticalCenter: parent.verticalCenter
-                                                            anchors.left: parent.left; anchors.right: parent.right
-                                                            anchors.leftMargin: 8; anchors.rightMargin: 8
-                                                            text: (model.detail && model.detail.length > 0) ? model.detail : "Waiting for approval"
-                                                            elide: Text.ElideRight
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 11
-                                                            color: "#fef08a"
-                                                        }
-                                                    }
-                                                    Rectangle {
-                                                        implicitHeight: 26
-                                                        implicitWidth: 60
-                                                        radius: 5
-                                                        color: "#eab308"
-                                                        Text {
-                                                            anchors.centerIn: parent
-                                                            text: "Jump ↵"
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 10
-                                                            font.weight: Font.Bold
-                                                            color: "#111113"
-                                                        }
-                                                    }
-                                                }
+                                            Text {
+                                                text: model.headerCount
+                                                font.family: Theme.fontMono
+                                                font.pixelSize: 10
+                                                color: Swarm.textFaint
                                             }
+                                            Item { Layout.fillWidth: true }
                                         }
 
-                                        // ── Pure Minimal Row (zero icon boxes, zero glow, pure typography) ──
                                         Rectangle {
                                             id: rowCard
-                                            visible: !isUrgent
                                             Layout.fillWidth: true
-                                            implicitHeight: 44
-                                            radius: 7
+                                            implicitHeight: rowWrap.isUrgent ? 68 : 46
+                                            radius: 8
+
                                             property bool hovered: rowMouse.containsMouse || ackBtnMouse.containsMouse
-                                            property color dCol: agentsScope.dotColor(model.status)
+                                            property bool active: hovered || rowWrap.isSelected
                                             property bool isLive: model.status === "working"
                                             property bool isIdleRow: model.status === "idle"
+                                            property bool canAck: model.status === "done"
+                                            // Solid fill so the status badge ring can match it exactly
+                                            property color fill: rowWrap.isUrgent
+                                                ? Swarm.mix(Swarm.base, rowWrap.hue, active ? 0.17 : 0.10)
+                                                : (active ? Swarm.raised : Swarm.base)
 
-                                            color: (hovered || isSelected) ? "#1c1c20" : "transparent"
+                                            color: fill
+                                            border.width: 1
+                                            border.color: rowWrap.isUrgent
+                                                ? Swarm.alpha(rowWrap.hue, rowWrap.isSelected ? 0.95 : 0.40)
+                                                : (rowWrap.isSelected ? Swarm.line : rowCard.fill)
+
+                                            Behavior on color { ColorAnimation { duration: 80 } }
 
                                             MouseArea {
                                                 id: rowMouse
@@ -862,83 +950,129 @@ Scope {
 
                                             RowLayout {
                                                 anchors.fill: parent
-                                                anchors.leftMargin: 10
-                                                anchors.rightMargin: 8
+                                                anchors.leftMargin: 9
+                                                anchors.rightMargin: 9
                                                 spacing: 10
 
-                                                // Clean 6px status dot
-                                                Rectangle {
-                                                    width: 6; height: 6; radius: 3
-                                                    color: rowCard.dCol
-                                                    SequentialAnimation on opacity {
-                                                        running: agentsScope.open && rowCard.isLive
-                                                        loops: Animation.Infinite
-                                                        NumberAnimation { from: 1.0; to: 0.35; duration: 900; easing.type: Easing.InOutSine }
-                                                        NumberAnimation { from: 0.35; to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+                                                // Harness mark tile with a status badge on its corner
+                                                Item {
+                                                    implicitWidth: 28
+                                                    implicitHeight: 28
+
+                                                    Rectangle {
+                                                        anchors.fill: parent
+                                                        radius: 7
+                                                        color: rowWrap.isUrgent
+                                                            ? Swarm.mix(rowCard.fill, rowWrap.hue, 0.16)
+                                                            : (rowCard.active ? Swarm.raisedHi : Swarm.raised)
+                                                        border.width: 1
+                                                        border.color: rowWrap.isUrgent ? Swarm.alpha(rowWrap.hue, 0.30) : Swarm.alpha(Swarm.text, 0.07)
+                                                        SwarmGlyph {
+                                                            anchors.centerIn: parent
+                                                            name: Swarm.toolGlyph(model.kind)
+                                                            size: 15
+                                                            stroke: 1.5
+                                                            color: rowWrap.isUrgent
+                                                                ? Swarm.mix(rowWrap.hue, Swarm.text, 0.35)
+                                                                : ((rowCard.isIdleRow && !rowCard.active) ? Swarm.textDim : Swarm.text)
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        visible: !rowCard.isIdleRow
+                                                        x: parent.width - 7
+                                                        y: parent.height - 7
+                                                        width: 11; height: 11; radius: 6
+                                                        color: rowCard.fill
+                                                        Rectangle {
+                                                            anchors.centerIn: parent
+                                                            width: 7; height: 7; radius: 4
+                                                            color: rowWrap.hue
+                                                            SequentialAnimation on opacity {
+                                                                running: agentsScope.open && rowCard.isLive
+                                                                loops: Animation.Infinite
+                                                                alwaysRunToEnd: true
+                                                                NumberAnimation { from: 1.0; to: 0.45; duration: 850; easing.type: Easing.InOutSine }
+                                                                NumberAnimation { from: 0.45; to: 1.0; duration: 850; easing.type: Easing.InOutSine }
+                                                            }
+                                                        }
                                                     }
                                                 }
 
-                                                // Title + quiet metadata
                                                 ColumnLayout {
                                                     Layout.fillWidth: true
-                                                    spacing: 1
+                                                    spacing: rowWrap.isUrgent ? 2 : 1
                                                     Text {
                                                         Layout.fillWidth: true
                                                         text: model.title
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontSans
                                                         font.pixelSize: 13
-                                                        font.weight: rowCard.isIdleRow ? Font.Normal : Font.Medium
-                                                        color: (rowCard.isIdleRow && !rowCard.hovered && !isSelected) ? "#a1a1aa" : "#f4f4f5"
+                                                        font.weight: rowWrap.isUrgent ? Font.DemiBold : (rowCard.isIdleRow ? Font.Normal : Font.Medium)
+                                                        color: (rowCard.isIdleRow && !rowCard.active) ? Swarm.textSub : Swarm.text
                                                     }
                                                     Text {
                                                         Layout.fillWidth: true
                                                         text: {
-                                                            const k = agentsScope.kindLabel(model.kind)
+                                                            const k = Swarm.toolLabel(model.kind)
+                                                            if (rowWrap.isUrgent) return model.project ? (k + " · " + model.project) : k
                                                             const sub = (model.detail && model.detail.length > 0) ? model.detail : model.project
                                                             return sub ? (k + " · " + sub) : k
                                                         }
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontSans
                                                         font.pixelSize: 11
-                                                        color: "#71717a"
+                                                        color: rowWrap.isUrgent ? Swarm.textSub : Swarm.textDim
+                                                    }
+                                                    Text {
+                                                        visible: rowWrap.isUrgent
+                                                        Layout.fillWidth: true
+                                                        text: (model.detail && model.detail.length > 0)
+                                                            ? model.detail
+                                                            : (model.status === "error" ? "Run failed" : "Waiting for your reply")
+                                                        elide: Text.ElideRight
+                                                        font.family: Theme.fontMono
+                                                        font.pixelSize: 11
+                                                        font.weight: Font.Medium
+                                                        color: rowWrap.hue
                                                     }
                                                 }
 
-                                                // Quiet workspace + age
                                                 Text {
                                                     visible: model.workspace > 0
                                                     text: "WS " + model.workspace
                                                     font.family: Theme.fontMono
                                                     font.pixelSize: 10
-                                                    color: (rowCard.hovered || isSelected) ? "#e4e4e7" : "#71717a"
+                                                    color: rowCard.active ? Swarm.textSub : Swarm.textDim
                                                 }
 
                                                 Text {
-                                                    Layout.preferredWidth: 34
+                                                    Layout.preferredWidth: 30
                                                     horizontalAlignment: Text.AlignRight
                                                     text: model.age
                                                     font.family: Theme.fontMono
                                                     font.pixelSize: 10
-                                                    color: "#52525b"
+                                                    color: rowWrap.isUrgent ? Swarm.mix(rowWrap.hue, Swarm.textSub, 0.4) : Swarm.textDim
                                                 }
 
-                                                // Hover ack OR monochrome keycap
+                                                // Quick-jump keycap; on hover a ready row swaps it for an ack check
                                                 Item {
-                                                    width: 20; height: 20
+                                                    implicitWidth: 20
+                                                    implicitHeight: 20
 
                                                     Rectangle {
-                                                        visible: (model.status === "done") && rowCard.hovered
+                                                        visible: rowCard.canAck && rowCard.hovered
                                                         anchors.fill: parent
-                                                        radius: 4
-                                                        color: ackBtnMouse.containsMouse ? "#143322" : "#27272a"
-                                                        Text {
+                                                        radius: 5
+                                                        color: ackBtnMouse.containsMouse ? Swarm.mix(Swarm.raised, Swarm.ready, 0.22) : Swarm.raisedHi
+                                                        border.width: 1
+                                                        border.color: ackBtnMouse.containsMouse ? Swarm.alpha(Swarm.ready, 0.6) : Swarm.line
+                                                        SwarmGlyph {
                                                             anchors.centerIn: parent
-                                                            text: "✓"
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 10
-                                                            font.weight: Font.Bold
-                                                            color: ackBtnMouse.containsMouse ? "#4ade80" : "#e4e4e7"
+                                                            name: "check"
+                                                            size: 12
+                                                            stroke: 1.7
+                                                            color: ackBtnMouse.containsMouse ? Swarm.ready : Swarm.textSub
                                                         }
                                                         MouseArea {
                                                             id: ackBtnMouse
@@ -952,20 +1086,16 @@ Scope {
                                                         }
                                                     }
 
-                                                    Rectangle {
-                                                        visible: model.slotNum <= 9 && !((model.status === "done") && rowCard.hovered)
+                                                    Keycap {
+                                                        visible: model.slotNum <= 9 && !(rowCard.canAck && rowCard.hovered)
                                                         anchors.centerIn: parent
-                                                        width: 19; height: 19; radius: 4
-                                                        color: isSelected ? "#27272a" : "#18181b"
-                                                        border.width: 1
-                                                        border.color: isSelected ? "#3f3f46" : "#27272a"
-                                                        Text {
-                                                            anchors.centerIn: parent
-                                                            text: String(model.slotNum)
-                                                            font.family: Theme.fontMono
-                                                            font.pixelSize: 10
-                                                            color: isSelected ? "#f4f4f5" : "#71717a"
-                                                        }
+                                                        implicitWidth: 20
+                                                        implicitHeight: 20
+                                                        radius: 5
+                                                        label: String(model.slotNum)
+                                                        cap: rowWrap.isUrgent ? rowWrap.hue : (rowCard.active ? Swarm.raisedHi : Swarm.raised)
+                                                        edge: rowWrap.isUrgent ? rowWrap.hue : Swarm.line
+                                                        ink: rowWrap.isUrgent ? Swarm.attentionInk : (rowCard.active ? Swarm.text : Swarm.textDim)
                                                     }
                                                 }
                                             }
@@ -977,25 +1107,34 @@ Scope {
                                 Rectangle {
                                     visible: !agentsScope.searchOpen && agentsScope.activeFilter !== "idle" && agentsScope.idleCount > 0
                                     Layout.fillWidth: true
-                                    Layout.topMargin: 4
-                                    implicitHeight: 26
-                                    radius: 6
-                                    color: idleTabM.containsMouse ? "#1c1c20" : "transparent"
+                                    Layout.topMargin: 6
+                                    implicitHeight: 30
+                                    radius: 8
+                                    color: idleTabM.containsMouse ? Swarm.raised : "transparent"
                                     RowLayout {
                                         anchors.fill: parent
-                                        anchors.leftMargin: 10; anchors.rightMargin: 8
+                                        anchors.leftMargin: 9; anchors.rightMargin: 9
+                                        spacing: 8
+                                        Rectangle {
+                                            Layout.leftMargin: 10
+                                            Layout.rightMargin: 11
+                                            implicitWidth: 7; implicitHeight: 7; radius: 4
+                                            color: "transparent"
+                                            border.width: 1
+                                            border.color: Swarm.idle
+                                        }
                                         Text {
                                             text: agentsScope.idleCount + " idle sessions"
                                             font.family: Theme.fontSans
-                                            font.pixelSize: 11
-                                            color: "#71717a"
+                                            font.pixelSize: 12
+                                            color: idleTabM.containsMouse ? Swarm.text : Swarm.textDim
                                         }
                                         Item { Layout.fillWidth: true }
                                         Text {
-                                            text: "Tab · /"
-                                            font.family: Theme.fontMono
-                                            font.pixelSize: 10
-                                            color: "#52525b"
+                                            text: "Browse"
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 11
+                                            color: idleTabM.containsMouse ? Swarm.textSub : Swarm.textFaint
                                         }
                                     }
                                     MouseArea {
@@ -1008,45 +1147,75 @@ Scope {
                                 }
                             }
                         }
+
+                        // Thin scroll position marker, only when the list overflows
+                        Rectangle {
+                            visible: listFlick.contentHeight > listFlick.height + 1
+                            anchors.right: parent.right
+                            anchors.rightMargin: 3
+                            width: 2
+                            radius: 1
+                            color: Swarm.raisedHi
+                            height: Math.max(24, listFlick.height * (listFlick.height / Math.max(1, listFlick.contentHeight)))
+                            y: 6 + (listFlick.height - height) * (listFlick.contentY / Math.max(1, listFlick.contentHeight - listFlick.height))
+                        }
                     }
 
-                    // ── Quiet Footer ──
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 1
-                        color: "#222226"
+                        implicitHeight: 1
+                        color: Swarm.lineSoft
                     }
 
+                    // ── Footer: keycap legend on a sunken strip ──
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: 28
-                        color: "#0d0d0f"
+                        implicitHeight: 32
+                        color: Swarm.sunken
+                        bottomLeftRadius: panelCard.radius
+                        bottomRightRadius: panelCard.radius
 
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 14
-                            anchors.rightMargin: 14
-                            spacing: 8
+                            anchors.rightMargin: 12
+                            spacing: 12
 
-                            Text {
-                                text: agentsScope.activeFilter === "idle"
-                                    ? "Idle · Tab active · / search · Esc"
-                                    : "1-9 jump · Enter · / search · Tab · C clear"
-                                font.family: Theme.fontMono
-                                font.pixelSize: 10
-                                color: "#52525b"
-                            }
+                            Hint { glyph: "return"; verb: "jump" }
+                            Hint { label: "1-9"; verb: "quick jump" }
+                            Hint { label: "tab"; verb: agentsScope.activeFilter === "all" ? "filter" : agentsScope.activeFilter === "waiting" ? "needs input" : agentsScope.activeFilter === "working" ? "running" : agentsScope.activeFilter === "done" ? "ready" : "idle" }
+                            Hint { label: "C"; verb: "clear" }
 
                             Item { Layout.fillWidth: true }
 
-                            Text {
-                                text: agentsScope.totalCount + ""
-                                font.family: Theme.fontMono
-                                font.pixelSize: 10
-                                color: "#52525b"
+                            Row {
+                                spacing: 3
+                                Keycap {
+                                    glyph: "command"
+                                    implicitHeight: 16
+                                    cap: Swarm.base
+                                    ink: Swarm.textSub
+                                    edge: Swarm.lineSoft
+                                }
+                                Keycap {
+                                    label: "B"
+                                    implicitHeight: 16
+                                    cap: Swarm.base
+                                    ink: Swarm.textSub
+                                    edge: Swarm.lineSoft
+                                }
                             }
                         }
                     }
+                }
+
+                // Border drawn last so no child ever paints over the hairline
+                Rectangle {
+                    anchors.fill: parent
+                    radius: panelCard.radius
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Swarm.line
                 }
             }
         }

@@ -8,6 +8,8 @@ mkdir -p "$QS_DIR"
 
 echo "Installing Swarmbar into $QS_DIR ..."
 install -m 755 "$SCRIPT_DIR/quickshell/agent-radar.py" "$QS_DIR/agent-radar.py"
+install -m 644 "$SCRIPT_DIR/quickshell/Swarm.qml" "$QS_DIR/Swarm.qml"
+install -m 644 "$SCRIPT_DIR/quickshell/SwarmGlyph.qml" "$QS_DIR/SwarmGlyph.qml"
 install -m 644 "$SCRIPT_DIR/quickshell/AgentsOverlay.qml" "$QS_DIR/AgentsOverlay.qml"
 install -m 644 "$SCRIPT_DIR/quickshell/NotificationsOverlay.qml" "$QS_DIR/NotificationsOverlay.qml"
 
@@ -19,8 +21,10 @@ if [[ ! -f "$QS_DIR/shell.qml" ]]; then
 fi
 if [[ ! -f "$QS_DIR/qmldir" ]]; then
   install -m 644 "$SCRIPT_DIR/quickshell/qmldir.example" "$QS_DIR/qmldir"
-elif ! grep -q "AgentsOverlay" "$QS_DIR/qmldir"; then
-  echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
+else
+  grep -q "singleton Swarm " "$QS_DIR/qmldir" || echo "singleton Swarm 1.0 Swarm.qml" >> "$QS_DIR/qmldir"
+  grep -q "SwarmGlyph " "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"
+  grep -q "AgentsOverlay " "$QS_DIR/qmldir" || echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
 fi
 
 echo ""

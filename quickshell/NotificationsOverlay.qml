@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Io
@@ -89,10 +90,94 @@ Scope {
         jumpProc.running = true
     }
 
+    // Derive the visual tone and the readable parts of a card.
+    // tone: attention | error | ready (Swarmbar agents), critical | ai | recall | low | normal (everything else)
+    // Blocked agents (attention, error) are sticky: no countdown, they stay until
+    // the user jumps, dismisses, or the agent stops being blocked.
+    function decorate(entry) {
+        const kind = entry.kind || "normal"
+        const body = entry.body || ""
+        const app = entry.appName || ""
+        let tone = kind
+        let tool = ""
+        let context = app.length > 0 ? app : "Notification"
+        let detail = body
+        let sticky = false
+
+        if (entry.agentId && entry.agentId.length > 0) {
+            const appParts = app.split(" · ")
+            const toolName = appParts[0] || "Agent"
+            const tl = toolName.toLowerCase()
+            tool = tl.indexOf("t3") === 0 ? "t3" : tl
+            const bodyParts = body.split(" · ")
+            let ws = ""
+            if (bodyParts.length > 1) {
+                const last = bodyParts[bodyParts.length - 1]
+                if (/^WS \d+$/.test(last) || /^[A-Z0-9]+$/.test(last)) ws = bodyParts.pop()
+            }
+            detail = bodyParts.join(" · ")
+            const waitingBody = detail.indexOf("Waiting") === 0 || detail === "Needs input"
+            if (kind === "critical") {
+                tone = /fail|error|crash|exited/i.test(detail) ? "error" : "attention"
+            } else if (kind === "recall") {
+                tone = waitingBody ? "attention" : "ready"
+            } else {
+                tone = "ready"
+            }
+            if (tone === "attention" && waitingBody) detail = "Waiting for your reply"
+            if (tone === "ready") detail = ""
+            const since = (kind === "recall" && appParts.length > 1) ? appParts[1] : ""
+            context = toolName + (ws.length > 0 ? (" · " + ws) : "") + (since.length > 0 ? (" · " + since) : "")
+            sticky = (tone === "attention" || tone === "error")
+        } else if (kind === "ai") {
+            const al = (app + " " + (entry.summary || "")).toLowerCase()
+            tool = al.indexOf("claude") !== -1 ? "claude"
+                : (al.indexOf("codex") !== -1 ? "codex"
+                : (al.indexOf("t3 code") !== -1 ? "t3" : "agent"))
+        }
+
+        entry.tone = tone
+        entry.tool = tool
+        entry.context = context
+        entry.detail = detail
+        entry.sticky = sticky
+        entry.rev = 0
+        return entry
+    }
+
+    function toneColor(tone) {
+        if (tone === "attention") return Swarm.attention
+        if (tone === "error" || tone === "critical") return Swarm.error
+        if (tone === "ready") return Swarm.ready
+        if (tone === "low") return Swarm.idle
+        return Swarm.textSub
+    }
+
+    function toneLabel(tone) {
+        if (tone === "attention") return "Needs input"
+        if (tone === "error") return "Failed"
+        if (tone === "ready") return "Ready"
+        if (tone === "critical") return "Urgent"
+        return ""
+    }
+
+    // Retire every card that belongs to an agent (it was answered, acked, or went away)
+    function resolveAgent(agentId) {
+        if (!agentId || agentId.length === 0) return
+        for (let i = 0; i < activeModel.count; i++) {
+            const row = activeModel.get(i)
+            if (row.agentId === agentId && row.sticky) activeModel.setProperty(i, "dismissing", true)
+        }
+    }
+
     function pushLocal(appName, summary, body, kind, timeoutMs, agentId) {
+        if (kind === "resolve") {
+            resolveAgent(agentId)
+            return
+        }
         if (paused) return
         const id = -Math.floor(Date.now() % 10000000)
-        insertOrUpdateCard({
+        const changed = insertOrUpdateCard(decorate({
             nid: id,
             appName: appName || "",
             summary: summary || "",
@@ -104,24 +189,45 @@ Scope {
             hasActions: false,
             agentId: agentId || "",
             timestamp: Qt.formatTime(new Date(), "HH:mm")
-        })
-        playChime(kind || "normal")
+        }))
+        if (changed) playChime(kind || "normal")
     }
 
+    // Returns false when the entry only refreshed an identical card (no new chime)
     function insertOrUpdateCard(entry) {
         if (entry.nid > 0) {
             for (let i = 0; i < activeModel.count; i++) {
                 if (activeModel.get(i).nid === entry.nid) {
                     activeModel.set(i, entry)
-                    return
+                    return true
                 }
             }
         }
+        // One card per agent: a re-nudge refreshes the existing card in place
+        if (entry.agentId && entry.agentId.length > 0) {
+            for (let i = 0; i < activeModel.count; i++) {
+                const cur = activeModel.get(i)
+                if (cur.agentId !== entry.agentId || cur.dismissing) continue
+                const same = cur.tone === entry.tone && cur.summary === entry.summary && cur.detail === entry.detail
+                const keys = ["appName", "summary", "body", "kind", "timeoutMs", "timestamp", "tone", "tool", "context", "detail", "sticky"]
+                for (let k = 0; k < keys.length; k++) {
+                    if (cur[keys[k]] !== entry[keys[k]]) activeModel.setProperty(i, keys[k], entry[keys[k]])
+                }
+                activeModel.setProperty(i, "rev", cur.rev + 1)
+                return !same
+            }
+        }
+        // Stack cap: evict the oldest transient card first, sticky ones last
         while (activeModel.count >= 5) {
-            const oldest = activeModel.get(activeModel.count - 1)
-            removeById(oldest.nid, false)
+            let victim = -1
+            for (let i = activeModel.count - 1; i >= 0; i--) {
+                if (!activeModel.get(i).sticky) { victim = i; break }
+            }
+            if (victim < 0) victim = activeModel.count - 1
+            removeById(activeModel.get(victim).nid, false)
         }
         activeModel.insert(0, entry)
+        return true
     }
 
     function requestDismiss(nid) {
@@ -224,7 +330,10 @@ Scope {
             if (isShot) {
                 ms = 1000
             } else if (n.expireTimeout > 0) {
-                ms = Math.max(700, Math.min(30000, Math.round(n.expireTimeout * 1000)))
+                // expireTimeout arrives in ms on this Quickshell build (a -t 1000
+                // card stayed 30s when multiplied); accept seconds too just in case.
+                const raw = n.expireTimeout > 100 ? n.expireTimeout : n.expireTimeout * 1000
+                ms = Math.max(700, Math.min(30000, Math.round(raw)))
             } else if (kind === "low") {
                 ms = 2800
             } else if (kind === "critical") {
@@ -239,7 +348,7 @@ Scope {
                 notifScope.requestDismiss(n.id)
             })
 
-            const entry = {
+            const entry = notifScope.decorate({
                 nid: n.id,
                 appName: n.appName || "",
                 summary: summaryText,
@@ -251,7 +360,7 @@ Scope {
                 hasActions: hasActs,
                 agentId: "",
                 timestamp: Qt.formatTime(new Date(), "HH:mm")
-            }
+            })
 
             // Queue while paused (e.g., privacy safe mode) instead of dropping
             if (notifScope.paused) {
@@ -281,13 +390,15 @@ Scope {
             top: true
             right: true
         }
+        // The window is padded so card shadows have room; the cards themselves
+        // still sit 48px below the top edge and 16px from the right edge.
         margins {
-            top: 48
-            right: 16
+            top: 40
+            right: 0
         }
 
-        implicitWidth: 368
-        implicitHeight: Math.min(680, Math.max(1, stackCol.implicitHeight + 8))
+        implicitWidth: 360 + 16 + 30
+        implicitHeight: Math.min(720, Math.max(1, stackCol.implicitHeight + 8 + 34))
         color: "transparent"
         visible: activeModel.count > 0
 
@@ -298,7 +409,9 @@ Scope {
         Column {
             id: stackCol
             anchors.right: parent.right
+            anchors.rightMargin: 16
             anchors.bottom: parent.bottom
+            anchors.bottomMargin: 34
             width: 360
             spacing: 8
 
@@ -312,17 +425,24 @@ Scope {
 
                     property int cardNid: model.nid
                     property string cardKind: model.kind
+                    property string tone: model.tone
                     property string cardAgentId: model.agentId || ""
                     property int cardTimeout: model.timeoutMs
+                    property int cardRev: model.rev
+                    property bool sticky: model.sticky
                     property bool isDismissing: model.dismissing
-                    property bool hovered: hoverArea.containsMouse
+                    property bool hovered: hoverArea.containsMouse || closeM.containsMouse
                     property real progress: 1.0
                     property bool entered: false
 
-                    readonly property color accent: cardKind === "critical" ? "#eab308"
-                        : (cardKind === "ai" ? "#4ade80"
-                        : (cardKind === "recall" ? "#eab308"
-                        : (cardKind === "low" ? "#52525b" : "#a1a1aa")))
+                    readonly property bool isAgent: cardAgentId.length > 0
+                    readonly property bool loud: tone === "attention" || tone === "error" || tone === "critical"
+                    readonly property bool compact: tone === "low"
+                    readonly property color hue: notifScope.toneColor(tone)
+                    readonly property string toneText: notifScope.toneLabel(tone)
+                    readonly property color fill: loud
+                        ? Swarm.mix(Swarm.base, hue, hovered ? 0.15 : 0.10)
+                        : (hovered ? Swarm.raised : Swarm.base)
 
                     Component.onCompleted: enterTimer.start()
 
@@ -333,16 +453,22 @@ Scope {
                     }
 
                     NumberAnimation {
+                        id: countdown
                         target: cardWrap
                         property: "progress"
                         from: 1.0
                         to: 0.0
                         duration: cardWrap.cardTimeout
-                        running: cardWrap.entered && !cardWrap.isDismissing
-                        paused: cardWrap.hovered
+                        running: cardWrap.entered && !cardWrap.isDismissing && !cardWrap.sticky
+                        paused: running && cardWrap.hovered
                         onFinished: {
-                            if (!cardWrap.isDismissing) notifScope.requestDismiss(cardWrap.cardNid)
+                            if (!cardWrap.isDismissing && !cardWrap.sticky) notifScope.requestDismiss(cardWrap.cardNid)
                         }
+                    }
+
+                    // A re-nudge for the same agent refreshes this card and its countdown
+                    onCardRevChanged: {
+                        if (!sticky && entered && !isDismissing) countdown.restart()
                     }
 
                     onIsDismissingChanged: {
@@ -366,32 +492,41 @@ Scope {
                     }
                     Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
+                    RectangularShadow {
+                        anchors.fill: cardBox
+                        radius: cardBox.radius
+                        blur: 24
+                        spread: -3
+                        offset.y: 8
+                        color: "#99000000"
+                    }
+
                     Rectangle {
                         id: cardBox
                         width: parent.width
-                        implicitHeight: Math.max(cardWrap.cardKind === "low" ? 50 : 66, contentRow.implicitHeight + 24)
+                        implicitHeight: Math.max(cardWrap.compact ? 48 : 62, contentRow.implicitHeight + 24)
                         radius: 12
-                        clip: true
-
-                        color: cardWrap.hovered ? "#18181b" : "#111113"
-                        border.width: 1
-                        border.color: cardWrap.hovered
-                            ? "#3f3f46"
-                            : (cardWrap.cardKind === "critical" || cardWrap.cardKind === "recall"
-                                ? "#715318"
-                                : "#27272a")
+                        color: cardWrap.fill
 
                         Behavior on color { ColorAnimation { duration: 120 } }
-                        Behavior on border.color { ColorAnimation { duration: 140 } }
 
-                        // Quiet 1px bottom countdown hairline
-                        Rectangle {
+                        // Countdown hairline for transient cards; sticky cards have none
+                        Item {
+                            visible: !cardWrap.sticky
                             anchors.bottom: parent.bottom
                             anchors.left: parent.left
-                            height: 1
-                            width: parent.width * cardWrap.progress
-                            opacity: cardWrap.hovered ? 0.50 : 0.25
-                            color: cardWrap.accent
+                            anchors.right: parent.right
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            anchors.bottomMargin: 1
+                            height: 2
+                            Rectangle {
+                                height: parent.height
+                                width: parent.width * cardWrap.progress
+                                radius: 1
+                                opacity: cardWrap.hovered ? 0.75 : 0.45
+                                color: cardWrap.hue
+                            }
                         }
 
                         RowLayout {
@@ -399,71 +534,152 @@ Scope {
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 14
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
                             spacing: 11
 
-                            Image {
-                                id: appImg
+                            // Leading mark: harness tile for agents, app icon, or a tone glyph
+                            Item {
+                                visible: !cardWrap.compact
                                 Layout.alignment: Qt.AlignTop
-                                Layout.topMargin: 2
-                                width: 26
-                                height: 26
-                                source: model.iconSource
-                                fillMode: Image.PreserveAspectFit
-                                smooth: true
-                                visible: model.iconSource.length > 0 && status === Image.Ready
+                                Layout.topMargin: 1
+                                implicitWidth: 30
+                                implicitHeight: 30
+
+                                Image {
+                                    id: appImg
+                                    anchors.fill: parent
+                                    anchors.margins: 1
+                                    source: model.iconSource
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: true
+                                    visible: model.tool.length === 0 && model.iconSource.length > 0 && status === Image.Ready
+                                }
+
+                                Rectangle {
+                                    visible: !appImg.visible
+                                    anchors.fill: parent
+                                    radius: 8
+                                    color: cardWrap.loud ? Swarm.mix(cardWrap.fill, cardWrap.hue, 0.16) : Swarm.raised
+                                    border.width: 1
+                                    border.color: cardWrap.loud ? Swarm.alpha(cardWrap.hue, 0.32) : Swarm.alpha(Swarm.text, 0.07)
+                                    SwarmGlyph {
+                                        anchors.centerIn: parent
+                                        name: model.tool.length > 0
+                                            ? Swarm.toolGlyph(model.tool)
+                                            : (cardWrap.tone === "critical" ? "alert" : (cardWrap.tone === "recall" ? "note" : "bell"))
+                                        size: 16
+                                        stroke: 1.5
+                                        color: cardWrap.loud ? Swarm.mix(cardWrap.hue, Swarm.text, 0.35) : Swarm.text
+                                    }
+                                }
+
+                                // Status badge, same language as the drawer rows
+                                Rectangle {
+                                    visible: cardWrap.isAgent
+                                    x: parent.width - 7
+                                    y: parent.height - 7
+                                    width: 11; height: 11; radius: 6
+                                    color: cardWrap.fill
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 7; height: 7; radius: 4
+                                        color: cardWrap.hue
+                                        SequentialAnimation on opacity {
+                                            running: cardWrap.sticky && cardWrap.entered
+                                            loops: Animation.Infinite
+                                            NumberAnimation { from: 1.0; to: 0.35; duration: 700; easing.type: Easing.InOutSine }
+                                            NumberAnimation { from: 0.35; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                                        }
+                                    }
+                                }
                             }
 
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: 3
+                                spacing: 2
 
-                                // Meta row: refined status dot + app label + timestamp / jump cue
+                                // Meta row: tone word, source, time, dismiss
                                 RowLayout {
                                     Layout.fillWidth: true
+                                    Layout.preferredHeight: 18
                                     spacing: 6
 
                                     Rectangle {
-                                        width: 6
-                                        height: 6
-                                        radius: 3
-                                        color: cardWrap.accent
+                                        visible: cardWrap.compact
+                                        implicitWidth: 6; implicitHeight: 6; radius: 3
+                                        color: cardWrap.hue
+                                    }
+
+                                    Text {
+                                        visible: cardWrap.toneText.length > 0
+                                        text: cardWrap.toneText
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        color: cardWrap.hue
                                     }
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: (model.appName && model.appName.length > 0) ? model.appName : "Notification"
+                                        text: model.context
                                         font.family: Theme.fontSans
                                         font.pixelSize: 11
-                                        font.weight: Font.Medium
-                                        color: "#aeb8cc"
+                                        font.weight: cardWrap.toneText.length > 0 ? Font.Normal : Font.Medium
+                                        color: Swarm.textDim
                                         elide: Text.ElideRight
                                     }
 
-                                    Rectangle {
-                                        visible: cardWrap.cardAgentId.length > 0 && cardWrap.hovered
-                                        radius: 4
-                                        color: Theme.withAlpha(cardWrap.accent, 0.18)
-                                        implicitHeight: 17
-                                        implicitWidth: jumpLbl.implicitWidth + 10
+                                    Row {
+                                        visible: cardWrap.isAgent && !cardWrap.sticky && cardWrap.hovered
+                                        spacing: 3
                                         Text {
-                                            id: jumpLbl
-                                            anchors.centerIn: parent
-                                            text: "Jump ↗"
-                                            font.family: Theme.fontMono
-                                            font.pixelSize: 10
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Jump"
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 11
                                             font.weight: Font.DemiBold
-                                            color: cardWrap.accent
+                                            color: cardWrap.hue
+                                        }
+                                        SwarmGlyph {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: "jump"
+                                            size: 11
+                                            stroke: 1.5
+                                            color: cardWrap.hue
                                         }
                                     }
 
                                     Text {
-                                        visible: !(cardWrap.cardAgentId.length > 0 && cardWrap.hovered)
+                                        visible: !(cardWrap.isAgent && !cardWrap.sticky && cardWrap.hovered)
                                         text: model.timestamp
                                         font.family: Theme.fontMono
                                         font.pixelSize: 10
-                                        color: "#9aa6be"
+                                        color: Swarm.textDim
+                                    }
+
+                                    // Dismiss without jumping (agent cards only; other cards dismiss on click)
+                                    Rectangle {
+                                        visible: cardWrap.isAgent && (cardWrap.sticky || cardWrap.hovered)
+                                        implicitWidth: 18
+                                        implicitHeight: 18
+                                        radius: 5
+                                        color: closeM.containsMouse ? Swarm.alpha(Swarm.text, 0.12) : "transparent"
+                                        SwarmGlyph {
+                                            anchors.centerIn: parent
+                                            name: "close"
+                                            size: 11
+                                            stroke: 1.4
+                                            color: closeM.containsMouse ? Swarm.text : Swarm.textDim
+                                        }
+                                        MouseArea {
+                                            id: closeM
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: notifScope.requestDismiss(cardWrap.cardNid)
+                                        }
                                     }
                                 }
 
@@ -473,28 +689,76 @@ Scope {
                                     font.family: Theme.fontSans
                                     font.pixelSize: 13
                                     font.weight: Font.DemiBold
-                                    color: "#ffffff"
+                                    color: Swarm.text
                                     elide: Text.ElideRight
                                     maximumLineCount: 2
                                     wrapMode: Text.WordWrap
+                                }
+
+                                // Blocked agents: what they are asking, plus the jump affordance
+                                RowLayout {
+                                    visible: cardWrap.sticky
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 5
+                                    spacing: 8
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: model.detail
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 11
+                                        font.weight: Font.Medium
+                                        color: Swarm.mix(cardWrap.hue, Swarm.text, 0.15)
+                                        wrapMode: Text.WrapAnywhere
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignBottom
+                                        implicitHeight: 22
+                                        implicitWidth: jumpRow.implicitWidth + 16
+                                        radius: 6
+                                        color: cardWrap.hovered ? Qt.lighter(cardWrap.hue, 1.14) : cardWrap.hue
+                                        Row {
+                                            id: jumpRow
+                                            anchors.centerIn: parent
+                                            spacing: 4
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "Jump"
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                                color: Swarm.attentionInk
+                                            }
+                                            SwarmGlyph {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                name: "jump"
+                                                size: 11
+                                                stroke: 1.6
+                                                color: Swarm.attentionInk
+                                            }
+                                        }
+                                    }
                                 }
 
                                 Text {
                                     Layout.fillWidth: true
-                                    visible: model.body.length > 0
-                                    text: model.body
+                                    visible: !cardWrap.sticky && model.detail.length > 0
+                                    text: model.detail
                                     font.family: Theme.fontSans
-                                    font.pixelSize: 11
-                                    color: "#c4cde0"
+                                    font.pixelSize: 12
+                                    color: Swarm.textSub
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 2
                                     elide: Text.ElideRight
-                                    lineHeight: 1.25
+                                    lineHeight: 1.2
                                 }
 
                                 Flow {
                                     Layout.fillWidth: true
-                                    Layout.topMargin: 4
+                                    Layout.topMargin: 5
                                     spacing: 6
                                     visible: model.hasActions
 
@@ -507,11 +771,11 @@ Scope {
                                         delegate: Rectangle {
                                             required property var modelData
                                             height: 24
-                                            width: actLbl.implicitWidth + 16
+                                            width: actLbl.implicitWidth + 18
                                             radius: 6
-                                            color: actM.containsMouse ? "#252934" : "#181b22"
+                                            color: actM.containsMouse ? Swarm.raisedHi : Swarm.raised
                                             border.width: 1
-                                            border.color: Theme.withAlpha(Theme.textPrimary, 0.10)
+                                            border.color: Swarm.line
 
                                             Text {
                                                 id: actLbl
@@ -520,7 +784,7 @@ Scope {
                                                 font.family: Theme.fontSans
                                                 font.pixelSize: 11
                                                 font.weight: Font.Medium
-                                                color: "#e5e7eb"
+                                                color: Swarm.text
                                             }
                                             MouseArea {
                                                 id: actM
@@ -543,18 +807,30 @@ Scope {
                             anchors.fill: parent
                             z: -1
                             hoverEnabled: true
-                            cursorShape: cardWrap.cardAgentId.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            cursorShape: cardWrap.isAgent ? Qt.PointingHandCursor : Qt.ArrowCursor
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                             onClicked: function(ev) {
                                 if (ev.button === Qt.RightButton) {
                                     notifScope.dismissAll()
                                 } else {
-                                    if (cardWrap.cardAgentId.length > 0) {
+                                    if (cardWrap.isAgent) {
                                         notifScope.jumpToAgent(cardWrap.cardAgentId)
                                     }
                                     notifScope.requestDismiss(cardWrap.cardNid)
                                 }
                             }
+                        }
+
+                        // Border drawn last so the hairline stays crisp over the fill
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: cardBox.radius
+                            color: "transparent"
+                            border.width: 1
+                            border.color: cardWrap.loud
+                                ? Swarm.alpha(cardWrap.hue, cardWrap.hovered ? 0.85 : 0.55)
+                                : (cardWrap.hovered ? Swarm.raisedHi : Swarm.line)
+                            Behavior on border.color { ColorAnimation { duration: 140 } }
                         }
                     }
                 }
