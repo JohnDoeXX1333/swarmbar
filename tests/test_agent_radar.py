@@ -75,8 +75,10 @@ def make_t3_db(path: Path) -> sqlite3.Connection:
 class FakeTerminal:
     """One terminal process owning a window per session, each running Claude, driven through the real hooks."""
 
-    def __init__(self, root: Path, folders: list[str], topics: dict[str, str] | None = None) -> None:
+    def __init__(self, root: Path, folders: list[str], topics: dict[str, str] | None = None,
+                 cwds: dict[str, str] | None = None) -> None:
         self.root, self.clock, self.glyph, self.topics = root, [time.time()], {}, topics or {}
+        cwds = cwds or {}
         self.children: dict[int, list[int]] = {100: []}
         self.info: dict[int, tuple[str, str, str]] = {}
         self.sessions: dict[str, tuple[int, int, str]] = {}
@@ -84,9 +86,10 @@ class FakeTerminal:
             shell, agent = 101 + 2 * n, 102 + 2 * n
             self.children[100].append(shell)
             self.children[shell] = [agent]
-            self.info[shell] = ("zsh", "zsh", f"/home/u/{folder}")
-            self.info[agent] = ("claude", "claude", f"/home/u/{folder}")
-            self.sessions[folder] = (agent, shell, f"/home/u/{folder}")
+            cwd = f"/home/u/{cwds.get(folder, folder)}"
+            self.info[shell] = ("zsh", "zsh", cwd)
+            self.info[agent] = ("claude", "claude", cwd)
+            self.sessions[folder] = (agent, shell, cwd)
             self.glyph[folder] = "\u2802"
 
     def __enter__(self) -> "FakeTerminal":
@@ -3176,6 +3179,109 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
                 t.tick(600)
                 later = t.poll()
                 self.assertEqual(later["counts"]["done"], 0, (gap, polled, later["agents"]))
+
+    def test_round25_a_finish_just_before_a_sibling_prompt_or_stop_is_still_announced(self) -> None:
+        topics = {"alpha": "Fix login bug", "beta": "Refactor parser"}
+        siblings = {
+            "prompt": lambda t: t.hook("beta", "permissionrequest", tool_name="Bash", tool_input={"command": "make"}),
+            "esc": lambda t: t.interrupt("beta"),
+            "failure": lambda t: t.hook("beta", "stopfailure", last_assistant_message="API Error: 529"),
+        }
+        for name, act in siblings.items():
+            for gap in (2.5, 3.0):
+                with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"], topics) as t:
+                    t.glyph.update(alpha="\u2733", beta="\u2733")
+                    t.poll()
+                    t.hook("alpha", "userpromptsubmit")
+                    t.hook("beta", "userpromptsubmit")
+                    t.glyph.update(alpha="\u2802", beta="\u2802")
+                    t.tick(3.5)
+                    t.poll()
+                    t.tick(0.3)
+                    t.hook("alpha", "stop")
+                    t.glyph["alpha"] = "\u2733"
+                    t.tick(gap)
+                    act(t)
+                    t.glyph["beta"] = "\u2733"
+                    t.tick(3.5 - 0.3 - gap if gap < 3.2 else 0.2)
+                    kinds: list[str] = []
+                    for _ in range(4):
+                        snap = t.poll()
+                        kinds += [n["kind"] for n in snap["nudges"]]
+                        t.tick(3.5)
+                    self.assertEqual(kinds.count("ai"), 1, (name, gap, kinds))
+                    self.assertEqual(sum(a["rawStatus"] == "done" for a in snap["agents"]), 1, (name, gap, snap["agents"]))
+
+    def test_round25_a_window_titled_with_another_sessions_folder_does_not_take_its_hook(self) -> None:
+        # Another window's topic names this session's folder, and this session's hook is not a working one
+        topics = {"alpha": "beta deploy", "beta": "Write the docs"}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"], topics) as t:
+            t.glyph.update(alpha="\u2802", beta="\u2802")
+            t.hook("alpha", "userpromptsubmit")
+            t.hook("beta", "userpromptsubmit")
+            t.tick(3.5)
+            t.poll()
+            t.hook("beta", "stopfailure", last_assistant_message="API Error: 529")
+            t.glyph["beta"] = "\u2733"
+            t.tick(1)
+            snap = t.poll()
+            self.assertEqual([n["kind"] for n in snap["nudges"]], ["error"])
+            self.assertEqual([a["rawStatus"] for a in snap["agents"] if a["rawStatus"] == "error"], ["error"])
+            self.assertIn("working", [a["rawStatus"] for a in snap["agents"]])  # alpha is still running
+
+    def test_round25_two_sessions_in_one_folder_are_not_told_apart_by_a_title_that_names_it(self) -> None:
+        topics = {"old": "proj release notes", "live": "Fix login bug"}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["old", "live"], topics, {"old": "proj", "live": "proj"}) as t:
+            t.glyph.update(old="\u2733", live="\u2733")
+            t.poll()  # the old session was idle before, and has no hook of its own
+            t.hook("live", "userpromptsubmit")
+            t.glyph["live"] = "\u2802"
+            kinds: list[str] = []
+            for _ in range(5):
+                t.tick(3.5)
+                snap = t.poll()
+                kinds += [n["kind"] for n in snap["nudges"]]
+                self.assertNotIn("done", [a["rawStatus"] for a in snap["agents"]], snap["agents"])
+            t.hook("live", "permissionrequest", tool_name="Bash", tool_input={"command": "make"})
+            t.glyph["live"] = "\u2733"
+            t.tick(1)
+            snap = t.poll()
+            kinds += [n["kind"] for n in snap["nudges"]]
+            self.assertEqual(kinds, ["critical"])
+            self.assertNotIn("done", [a["rawStatus"] for a in snap["agents"]], snap["agents"])
+            waiting = [a for a in snap["agents"] if a["rawStatus"] == "waiting"]
+            self.assertEqual(len(waiting), 1)
+            self.assertTrue(waiting[0]["ambiguousAddress"] or not waiting[0]["id"].startswith("win:"), waiting)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
+    def test_round25_clear_and_jump_retire_queued_ready_cards(self) -> None:
+        root = Path(__file__).resolve().parent.parent / "quickshell"
+        script = r"""
+const fs=require('fs');
+const agents=fs.readFileSync(process.argv[1],'utf8'), notes=fs.readFileSync(process.argv[2],'utf8');
+const grab=(src,n)=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+function world(){
+  const retired=[];
+  const api=new Function('retired',`let attentionIds={},allActiveItems=[],seenDone={},actionQueue=[],helperPath='h';
+    const agentsScope={agentNudge:(a,b,c,kind,t,id)=>{if(kind==='resolve')retired.push(id)}};
+    function enqueueAction(){}function close(){}
+    ${['resolveToast','focusAgent','ackAgent','ackAll','retireStale'].map(n=>grab(agents,n)).join('\n')}
+    return {focusAgent,ackAgent,ackAll,retireStale,set:(a,d,s)=>{allActiveItems=a;attentionIds=d;seenDone=s},seen:()=>seenDone}`)(retired);
+  return {...api,retired};
+}
+const out={};
+const done=[{agentId:'t3:A',status:'done'},{agentId:'win:0x1',status:'done'}];
+let w=world(); w.set(done,{},{}); w.ackAll(); out.clear=w.retired.slice().sort();
+w=world(); w.set(done,{},{}); w.focusAgent('t3:A'); out.jump=w.retired.slice();
+w=world(); w.set(done,{},{'t3:A':true,'win:0x1':true});
+w.retireStale([{agentId:'t3:A',status:'done',acked:false},{agentId:'win:0x1',status:'working',acked:false}]);
+out.moved=w.retired.slice();
+console.log(JSON.stringify(out));
+"""
+        res = subprocess.run(["node", "-e", script, str(root / "AgentsOverlay.qml"), str(root / "NotificationsOverlay.qml")],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"clear": ["t3:A", "win:0x1"], "jump": ["t3:A"], "moved": ["win:0x1"]})
 
 
 if __name__ == "__main__":

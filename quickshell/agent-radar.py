@@ -37,6 +37,7 @@ T3_RUNTIME_FILE = T3_HOME / "userdata/server-runtime.json"
 
 RENUDGE_INTERVAL_SEC = 300       # 5 minutes
 MAX_RENUDGES = 3                 # for blocked/waiting agents (done caps at 1)
+SIBLING_FINISH_SLACK_SEC = 8.0  # a finish this much before a sibling's prompt, Esc or failure shares its poll
 DONE_RECENT_WINDOW_SEC = 45 * 60 # 45 minutes; stale completions older than this stay idle
 COLD_START_DONE_WINDOW_SEC = 15 * 60  # on cold start, do not resurrect >15m-old completed threads
 HOOK_STALE_SEC = 6 * 3600
@@ -1073,6 +1074,10 @@ def collect_terminal_agents(
     # first, then unnamed spinners (1b2), so a shell titled with the folder cannot take a busy agent.
     used_shared_apids: set[int] = set()
     spinner_addrs = {sw["addr"] for sw in shared_spinner_windows}
+    # A session that has finished or failed cannot own a window that is spinning
+    hook_state: dict[int, str] = {}
+    for h in hooks:  # newest first
+        hook_state.setdefault(int(h.get("agent_pid") or 0), str(h.get("status") or ""))
 
     def bind_by_folder(spinners: bool) -> None:
         for win_pid, outer_agents in shared_outer_by_pid.items():
@@ -1095,6 +1100,8 @@ def collect_terminal_agents(
                         continue
                     base = Path(acwd).name if acwd and acwd != home else ""
                     if not base or bases[base] > 1:
+                        continue
+                    if spinners and hook_state.get(apid) in ("done", "error"):
                         continue
                     # Skip if a claimed window of this kind already matches this cwd basename
                     if claimed > 0 and any(
@@ -1288,13 +1295,21 @@ def collect_terminal_agents(
         # 2a. Bind by cwd basename in the window title only when it pairs one window with one hook;
         #     two windows or two sessions in the same folder stay unbound.
         named: list[list[int]] = []
+        folder_sessions = Counter(
+            Path(c).name for _p, k, c in shared_outer_by_pid.get(win_pid, []) if k == kind and c and c != home
+        )
         for row in group_rows:
             hits: list[int] = []
             for idx, h in eligible:
                 h_cwd = h.get("cwd") or ""
                 base = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                if idx not in used_hooks and base and _title_matches_cwd_base(row["title"], base):
-                    hits.append(idx)
+                if idx in used_hooks or not base or not _title_matches_cwd_base(row["title"], base):
+                    continue
+                # Two live sessions in one folder cannot be told apart by it, and a spinner never belongs to a
+                # session that has finished or failed
+                if folder_sessions[base] > 1 or (h.get("status") in ("done", "error") and has_spinner(row["title"])):
+                    continue
+                hits.append(idx)
             named.append(hits)
         hook_hits = Counter(idx for hits in named for idx in hits)
         unmatched_rows: list[dict[str, Any]] = []
@@ -1354,11 +1369,14 @@ def collect_terminal_agents(
         stop_at = _recent_stop(hooks, group_pids, now) if kind == "claude" else 0.0
         # A finish a window already announced (its title went idle, and the row was listed done) must not get
         # a second row from its hook. Each such window row accounts for one hook.
-        shown_since = sorted(
-            float(prev_lookup[rid].get("status_since", 0) or 0)
-            for rid in (r.get("row_id") or f"win:{r['addr']}" for r in unmatched_rows)
-            if rid in prev_lookup and prev_lookup[rid].get("status") == "done"
-        )
+        shown_since = []
+        for rid in (r.get("row_id") or f"win:{r['addr']}" for r in unmatched_rows):
+            rec = prev_lookup.get(rid) or {}
+            if rec.get("status") == "done":
+                shown_since.append(float(rec.get("status_since", 0) or 0))
+            elif rec.get("acked_status") == "done" and float(rec.get("acked_at", 0) or 0) > 0:
+                shown_since.append(float(rec["acked_at"]))
+        shown_since.sort()
         shown_idx: set[int] = set()
         for idx, h in eligible:  # newest hook first
             if h.get("status") == "done":
@@ -1380,14 +1398,14 @@ def collect_terminal_agents(
                     (
                         idx not in shown_idx
                         and bool(unbound_wait)
-                        and float(h.get("ts", 0)) >= min_wait_ts - 2.0
+                        and float(h.get("ts", 0)) >= min_wait_ts - SIBLING_FINISH_SLACK_SEC
                         and (now - float(h.get("ts", 0))) <= 30.0
                     )
                     or not unambiguous_count
                     or (
                         idx not in shown_idx
                         and stop_at
-                        and float(h.get("ts", 0)) >= stop_at - 1.0
+                        and float(h.get("ts", 0)) >= stop_at - SIBLING_FINISH_SLACK_SEC
                         and (now - float(h.get("ts", 0))) <= 30.0
                     )
                     or (

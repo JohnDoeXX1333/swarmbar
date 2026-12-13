@@ -44,6 +44,7 @@ Scope {
     property var allIdleItems: ([])
     // Agents currently blocked (waiting or error), used to retire their sticky toasts
     property var attentionIds: ({})
+    property var seenDone: ({})
 
     // Panel geometry. The window is larger than the card so the drop shadow has room;
     // the input mask keeps the shadow margin click-through.
@@ -65,6 +66,18 @@ Scope {
 
     function resolveToast(agentId) {
         if (agentId) agentsScope.agentNudge("", "", "", "resolve", 0, agentId)
+    }
+
+    // A finished agent that is no longer waiting to be looked at retires its Ready card, shown or queued
+    function retireStale(rows) {
+        const nowDone = {}
+        for (let i = 0; i < rows.length; i++) {
+            if (rows[i].status === "done" && !rows[i].acked) nowDone[rows[i].agentId] = true
+        }
+        for (const id in seenDone) {
+            if (!nowDone[id]) resolveToast(id)
+        }
+        seenDone = nowDone
     }
 
     function toggle() {
@@ -205,6 +218,7 @@ Scope {
     function focusAgent(agentId) {
         if (!agentId) return
         enqueueAction(["python3", helperPath, "focus", agentId])
+        resolveToast(agentId)
         close()
     }
 
@@ -217,6 +231,7 @@ Scope {
     function ackAll() {
         enqueueAction(["python3", helperPath, "ack-all"])
         for (const id in attentionIds) resolveToast(id)
+        for (let i = 0; i < allActiveItems.length; i++) resolveToast(allActiveItems[i].agentId)
     }
 
     function setFilter(f) {
@@ -501,6 +516,7 @@ Scope {
                 if (!nowAttention[oldId]) resolveToast(oldId)
             }
             attentionIds = nowAttention
+            retireStale(activeArr)
 
             const nudges = d.nudges || []
             for (let j = 0; j < nudges.length; j++) {
