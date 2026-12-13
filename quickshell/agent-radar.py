@@ -6,15 +6,14 @@ Tracks: T3 Code, Claude Code, OMP, Agy/Agy2, Codex, Pi, OpenCode, Herdr across a
 """
 from __future__ import annotations
 
-import contextlib
-import fcntl
+import html
 import json
 import os
-import sqlite3
+import re
+import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,9 +23,14 @@ STATE_FILE = RUNTIME_DIR / "state.json"
 LOCK_FILE = RUNTIME_DIR / "state.lock"
 PERSIST_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "swarmbar"
 ACKED_FILE = PERSIST_DIR / "acked.json"
+SPAWN_STATE_FILE = PERSIST_DIR / "spawn.json"
 
-T3_DB = Path.home() / ".t3/userdata/statev2.sqlite"
-T3_ENV_ID_FILE = Path.home() / ".t3/userdata/environment-id"
+T3_HOME = Path(os.environ.get("T3CODE_HOME", str(Path.home() / ".t3")))
+T3_DB = T3_HOME / "userdata/statev2.sqlite"
+T3_ENV_ID_FILE = T3_HOME / "userdata/environment-id"
+T3_SETTINGS_FILE = T3_HOME / "userdata/settings.json"
+T3_MANIFEST_FILE = T3_HOME / "userdata/model-manifest.json"
+T3_RUNTIME_FILE = T3_HOME / "userdata/server-runtime.json"
 
 RENUDGE_INTERVAL_SEC = 300       # 5 minutes
 MAX_RENUDGES = 3                 # for blocked/waiting agents (done caps at 1)
@@ -49,8 +53,11 @@ TERMINAL_CLASSES = (
 def has_spinner(title: str) -> bool:
     if not title:
         return False
-    first = title.lstrip()[:2]
-    for ch in first:
+    # Strip known leading CLI badges (e.g. OMP "π <braille> title", Claude "✳ title")
+    t = title.lstrip()
+    while t and t[0] in ("π", "✳", "✦", ">", "·", "•", " "):
+        t = t[1:].lstrip()
+    for ch in t[:4]:
         cp = ord(ch)
         if 0x2800 <= cp <= 0x28FF or ch in ("◐", "◓", "◑", "◒", "⏳"):
             return True
@@ -60,7 +67,7 @@ def has_spinner(title: str) -> bool:
 def clean_title(title: str, fallback: str = "") -> str:
     t = (title or "").strip()
     while t and (
-        t[0] in ("✳", "π", ">", "·", "•", " ", "⏳", "◐", "◓", "◑", "◒")
+        t[0] in ("✳", "✦", "π", ">", "·", "•", " ", "⏳", "◐", "◓", "◑", "◒")
         or (0x2800 <= ord(t[0]) <= 0x28FF)
     ):
         t = t[1:].lstrip()
@@ -79,21 +86,44 @@ def normalize_text(s: str) -> str:
     )
 
 
-def title_matches_window(agent_title: str, active_title: str) -> bool:
+def title_matches_window(agent_title: str, active_title: str, agent_project: str = "") -> bool:
     """Match a T3 thread title against a possibly truncated Hyprland window title."""
     a = normalize_text(agent_title)
     w = normalize_text(active_title)
     if not a or not w:
         return False
-    if a in w:
-        return True
+
     # T3 window titles look like "<project> / <thread title>" and may truncate with "..." or "…"
-    thread_part = w.split(" / ", 1)[-1].strip()
+    win_proj = ""
+    if " / " in w:
+        win_proj, thread_part = w.split(" / ", 1)
+        win_proj = win_proj.strip()
+        thread_part = thread_part.strip()
+    else:
+        thread_part = w
+
+    proj = normalize_text(agent_project)
+    if proj and win_proj and win_proj != "no project":
+        wp = (
+            win_proj[:-3].strip()
+            if win_proj.endswith("...")
+            else (win_proj[:-1].strip() if win_proj.endswith("…") else win_proj)
+        )
+        if wp and proj != wp and not proj.startswith(wp):
+            return False
+
+    if a == thread_part:
+        return True
+
+    truncated = False
     if thread_part.endswith("..."):
         thread_part = thread_part[:-3].strip()
+        truncated = True
     elif thread_part.endswith("…"):
         thread_part = thread_part[:-1].strip()
-    if len(thread_part) >= 10 and (a.startswith(thread_part) or thread_part in a):
+        truncated = True
+
+    if truncated and len(thread_part) >= 10 and a.startswith(thread_part):
         return True
     return False
 
@@ -101,6 +131,7 @@ def title_matches_window(agent_title: str, active_title: str) -> bool:
 def parse_iso(ts: str | None) -> float:
     if not ts:
         return 0.0
+    from datetime import datetime
     try:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
     except Exception:
@@ -132,11 +163,11 @@ def get_t3_env_id() -> str:
 
 def signal_waybar() -> None:
     try:
-        subprocess.run(
+        subprocess.Popen(
             ["pkill", "-RTMIN+12", "waybar"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1,
+            start_new_session=True,
         )
     except Exception:
         pass
@@ -144,15 +175,23 @@ def signal_waybar() -> None:
 
 # Concurrency-safe state and persistent ack store
 
-@contextlib.contextmanager
-def state_lock() -> Iterator[None]:
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+class _StateLock:
+    def __enter__(self) -> None:
+        import fcntl
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self._lf = open(LOCK_FILE, "a+", encoding="utf-8")
+        fcntl.flock(self._lf.fileno(), fcntl.LOCK_EX)
+
+    def __exit__(self, *args: Any) -> None:
+        import fcntl
         try:
-            yield
+            fcntl.flock(self._lf.fileno(), fcntl.LOCK_UN)
         finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            self._lf.close()
+
+
+def state_lock() -> _StateLock:
+    return _StateLock()
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -313,11 +352,13 @@ def match_hook(
 
 # Hyprland helpers
 
-def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str]:
+def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str, bool]:
+    clients_ok = False
     try:
         clients = json.loads(
             subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=1.0)
         )
+        clients_ok = True
     except Exception:
         clients = []
     active_addr = ""
@@ -330,7 +371,7 @@ def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str]:
         active_title = aw.get("title", "") or ""
     except Exception:
         pass
-    return clients, active_addr, active_title
+    return clients, active_addr, active_title, clients_ok
 
 
 def detect_agent_in_window(
@@ -465,46 +506,93 @@ def collect_terminal_agents(
     return agents, {"t3": t3_window, "herdr": herdr_window}
 
 
-def collect_t3_agents(
+def _collect_t3_agents(
     t3_win: dict[str, Any],
     now: float,
     acked_map: dict[str, float],
     is_cold_start: bool = False,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if not T3_DB.exists():
-        return []
+        return [], True
+    import sqlite3
     agents: list[dict[str, Any]] = []
     try:
         conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.6)
         conn.row_factory = sqlite3.Row
-        rows = conn.execute(
+        has_subagents_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_subagents'"
+            ).fetchone()
+        )
+        req_cols = {
+            r[1]
+            for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)").fetchall()
+        }
+        has_req_kind = "kind" in req_cols
+        has_req_created = "created_at" in req_cols
+        req_kind_cmd_sql = "SUM(CASE WHEN req.kind = 'command' THEN 1 ELSE 0 END)" if has_req_kind else "COUNT(*)"
+        req_kind_inp_sql = "SUM(CASE WHEN req.kind = 'user_input' THEN 1 ELSE 0 END)" if has_req_kind else "0"
+        req_since_sql = "MIN(req.created_at)" if has_req_created else "NULL"
+
+        subagents_union_sql = (
             """
-            WITH candidate_threads AS (
-              -- Always include threads with active runs, pending requests, or active child runs
-              SELECT t.thread_id
-              FROM orchestration_v2_projection_threads t
-              WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
-                     OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
-                AND (
-                  EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_runtime_requests req
-                    WHERE req.thread_id = t.thread_id AND req.status = 'pending'
-                  )
-                  OR (SELECT r.status FROM orchestration_v2_projection_runs r
-                      WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
-                      ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1)
-                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                  OR EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_threads c
-                    WHERE json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id
-                      AND c.deleted_at IS NULL AND c.archived_at IS NULL
-                      AND (SELECT cr.status FROM orchestration_v2_projection_runs cr
-                           WHERE cr.thread_id = c.thread_id AND cr.status NOT IN ('rolled_back', 'cancelled')
-                           ORDER BY cr.ordinal DESC, cr.run_id DESC LIMIT 1)
-                          IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                  )
-                )
+              UNION
+              SELECT s.thread_id AS parent_id,
+                     COALESCE(s.child_thread_id, s.subagent_id) AS child_id
+              FROM orchestration_v2_projection_subagents s
+              LEFT JOIN orchestration_v2_projection_threads c ON c.thread_id = s.child_thread_id
+              WHERE s.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND s.completed_at IS NULL
+                AND (c.thread_id IS NULL OR (c.deleted_at IS NULL AND c.archived_at IS NULL))
+            """
+            if has_subagents_tbl
+            else ""
+        )
+        rows = conn.execute(
+            f"""
+            WITH active_run_threads AS (
+              SELECT DISTINCT r.thread_id
+              FROM orchestration_v2_projection_runs r
+              WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND (SELECT r2.status FROM orchestration_v2_projection_runs r2
+                     WHERE r2.thread_id = r.thread_id AND r2.status NOT IN ('rolled_back', 'cancelled')
+                     ORDER BY r2.ordinal DESC, r2.run_id DESC LIMIT 1)
+                    IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            ),
+            active_child_pairs AS (
+              SELECT json_extract(c.payload_json, '$.lineage.parentThreadId') AS parent_id,
+                     c.thread_id AS child_id
+              FROM active_run_threads art
+              JOIN orchestration_v2_projection_threads c ON c.thread_id = art.thread_id
+              WHERE c.deleted_at IS NULL AND c.archived_at IS NULL
+                AND json_extract(c.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                AND json_extract(c.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+              {subagents_union_sql}
+            ),
+            active_child_counts AS (
+              SELECT parent_id, COUNT(*) AS cnt
+              FROM active_child_pairs
+              GROUP BY parent_id
+            ),
+            pending_req_counts AS (
+              SELECT COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) AS thread_id,
+                     COUNT(*) AS cnt,
+                     SUM(CASE WHEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) != req.thread_id THEN 1 ELSE 0 END) AS child_cnt,
+                     {req_kind_cmd_sql} AS cmd_cnt,
+                     {req_kind_inp_sql} AS input_cnt,
+                     {req_since_sql} AS pending_since
+              FROM orchestration_v2_projection_runtime_requests req
+              LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = req.thread_id
+              WHERE req.status = 'pending'
+                AND (rt.thread_id IS NULL OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL))
+              GROUP BY COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
+            ),
+            candidate_ids AS (
+              SELECT thread_id FROM active_run_threads
+              UNION
+              SELECT thread_id FROM pending_req_counts
+              UNION
+              SELECT parent_id AS thread_id FROM active_child_counts
               UNION
               -- Plus the 40 most recently updated top-level threads (for recent done + idle search)
               SELECT thread_id FROM (
@@ -532,26 +620,27 @@ def collect_t3_agents(
               (SELECT r.completed_at FROM orchestration_v2_projection_runs r
                WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
-              (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests req
-               WHERE req.thread_id = t.thread_id AND req.status = 'pending') AS pending_reqs,
-              (SELECT COUNT(*) FROM orchestration_v2_projection_threads c
-               WHERE json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id
-                 AND c.deleted_at IS NULL AND c.archived_at IS NULL
-                 AND (SELECT cr.status FROM orchestration_v2_projection_runs cr
-                      WHERE cr.thread_id = c.thread_id AND cr.status NOT IN ('rolled_back', 'cancelled')
-                      ORDER BY cr.ordinal DESC, cr.run_id DESC LIMIT 1)
-                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-              ) AS active_children,
+              COALESCE(prc.cnt, 0) AS pending_reqs,
+              COALESCE(prc.child_cnt, 0) AS pending_child_reqs,
+              COALESCE(prc.cmd_cnt, 0) AS pending_cmd_reqs,
+              COALESCE(prc.input_cnt, 0) AS pending_input_reqs,
+              prc.pending_since AS pending_since,
+              COALESCE(acc.cnt, 0) AS active_children,
               json_extract(t.payload_json, '$.settledAt') AS settled_at
-            FROM candidate_threads ct
-            JOIN orchestration_v2_projection_threads t ON t.thread_id = ct.thread_id
+            FROM candidate_ids cid
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = cid.thread_id
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
+            LEFT JOIN pending_req_counts prc ON prc.thread_id = t.thread_id
+            LEFT JOIN active_child_counts acc ON acc.parent_id = t.thread_id
+            WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+              AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
+                   OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
             ORDER BY t.updated_at DESC
             """
         ).fetchall()
         conn.close()
     except Exception:
-        return []
+        return [], False
 
     done_window = COLD_START_DONE_WINDOW_SEC if is_cold_start else DONE_RECENT_WINDOW_SEC
     unacked_done_count = 0
@@ -561,10 +650,15 @@ def collect_t3_agents(
         aid = f"t3:{r['thread_id']}"
         run_status = (r["run_status"] or "").lower()
         pending_reqs = int(r["pending_reqs"] or 0)
+        pending_child_reqs = int(r["pending_child_reqs"] or 0)
+        pending_cmd_reqs = int(r["pending_cmd_reqs"] or 0)
+        pending_input_reqs = int(r["pending_input_reqs"] or 0)
         active_children = int(r["active_children"] or 0)
         updated_ts = parse_iso(r["updated_at"])
-        completed_ts = parse_iso(r["run_completed"]) or updated_ts
+        run_completed_ts = parse_iso(r["run_completed"])
+        completed_ts = run_completed_ts or updated_ts
         created_ts = parse_iso(r["run_created"]) or updated_ts
+        pending_since_ts = parse_iso(r["pending_since"])
         settled = bool(r["settled_at"])
 
         proj = r["project"] if r["project"] and r["project"] != "No project" else ""
@@ -574,8 +668,17 @@ def collect_t3_agents(
 
         if pending_reqs > 0 or run_status == "waiting":
             status = "waiting"
-            detail = f"{pending_reqs} pending approval" if pending_reqs else "Needs input"
-            ref_ts = updated_ts
+            if pending_reqs > 0:
+                from_child = pending_child_reqs >= pending_reqs
+                if pending_input_reqs > 0 and pending_cmd_reqs == 0:
+                    detail = "Subagent needs your answer" if from_child else "Needs your answer"
+                elif from_child:
+                    detail = "Subagent needs approval"
+                else:
+                    detail = f"{pending_reqs} pending approval"
+            else:
+                detail = "Needs input"
+            ref_ts = pending_since_ts or updated_ts
         elif run_status in ("running", "starting", "preparing", "queued"):
             status = "working"
             if active_children > 0:
@@ -590,10 +693,10 @@ def collect_t3_agents(
             sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = completed_ts or updated_ts
-        elif run_status in ("error", "failed") and (now - updated_ts) < 2 * 3600:
+        elif run_status in ("error", "failed") and not settled and (now - (run_completed_ts or created_ts)) < 2 * 3600:
             status = "error"
-            detail = proj or "Run failed"
-            ref_ts = updated_ts
+            detail = f"{proj} · Run failed" if proj else "Run failed"
+            ref_ts = run_completed_ts or created_ts
         elif run_status == "completed" and not settled and (now - completed_ts) < done_window:
             # Do not let already-acked threads consume one of the 5 fresh ready slots
             already_acked = acked_map.get(aid, 0.0) >= completed_ts
@@ -635,16 +738,28 @@ def collect_t3_agents(
                 "updatedAt": ref_ts,
             }
         )
+    return agents, True
+
+
+def collect_t3_agents(
+    t3_win: dict[str, Any],
+    now: float,
+    acked_map: dict[str, float],
+    is_cold_start: bool = False,
+) -> list[dict[str, Any]]:
+    agents, _ = _collect_t3_agents(t3_win, now, acked_map, is_cold_start=is_cold_start)
     return agents
 
 
-def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str, Any]]:
+def _collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> tuple[list[dict[str, Any]], bool]:
     try:
         out = subprocess.check_output(
             ["hd-talk", "list"], text=True, stderr=subprocess.DEVNULL, timeout=0.9
         )
+    except FileNotFoundError:
+        return [], True
     except Exception:
-        return []
+        return [], False
 
     agents: list[dict[str, Any]] = []
     for line in out.splitlines()[1:]:
@@ -686,6 +801,11 @@ def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str
                 "updatedAt": now,
             }
         )
+    return agents, True
+
+
+def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    agents, _ = _collect_herdr_agents(herdr_win, now)
     return agents
 
 
@@ -694,17 +814,29 @@ def collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> list[dict[str
 STATUS_ORDER = {"waiting": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
 
 
-def _collect_all_raw(now: float, acked_map: dict[str, float], is_cold_start: bool) -> tuple[list[dict[str, Any]], str, str]:
-    clients, active_addr, active_title = get_hypr_clients()
+def _collect_all_raw(
+    now: float, acked_map: dict[str, float], is_cold_start: bool
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, bool], str, str]:
+    clients, active_addr, active_title, hypr_ok = get_hypr_clients()
     children, info = scan_proc_tree()
     live_pids = set(info.keys())
     hooks = load_hooks(now, live_pids=live_pids)
 
     term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now)
-    t3_agents = collect_t3_agents(special_wins["t3"], now, acked_map, is_cold_start=is_cold_start)
-    herdr_agents = collect_herdr_agents(special_wins["herdr"], now)
+    t3_agents, t3_ok = _collect_t3_agents(special_wins["t3"], now, acked_map, is_cold_start=is_cold_start)
+    herdr_agents, herdr_ok = _collect_herdr_agents(special_wins["herdr"], now)
 
-    return term_agents + t3_agents + herdr_agents, active_addr, active_title
+    by_source = {
+        "terminal": term_agents,
+        "t3": t3_agents,
+        "herdr": herdr_agents,
+    }
+    source_ok = {
+        "terminal": hypr_ok,
+        "t3": t3_ok,
+        "herdr": herdr_ok,
+    }
+    return by_source, source_ok, active_addr, active_title
 
 
 def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
@@ -718,18 +850,55 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
         except Exception:
             pass
 
-    now = time.time()
-    pre_acked = load_acked(now)
+    collected_at = time.time()
+    pre_acked = load_acked(collected_at)
     is_cold_start = not STATE_FILE.exists()
 
     # Collect external sources outside the state lock so I/O never blocks ack/focus
-    raw_agents, active_addr, active_title = _collect_all_raw(now, pre_acked, is_cold_start)
+    collected = _collect_all_raw(collected_at, pre_acked, is_cold_start)
+    if len(collected) == 4:
+        by_source, source_ok, active_addr, active_title = collected
+    else:
+        flat_agents, active_addr, active_title = collected  # type: ignore[misc]
+        by_source = {"terminal": [], "t3": [], "herdr": []}
+        for item in flat_agents:
+            by_source.setdefault(item.get("source", "terminal"), []).append(item)
+        source_ok = {k: True for k in by_source}
 
     with state_lock():
+        now = time.time()
         state = load_state()
+        stale_commit = emit_nudges and collected_at < float(state.get("last_commit_at", 0) or 0)
         acked_map = load_acked(now)
         acked_dirty = False
         prev_map: dict[str, Any] = state.get("agents", {})
+        cached_by_source: dict[str, list[dict[str, Any]]] = state.get("last_source_agents", {})
+
+        # Retain last healthy collection for any source that hit a transient failure
+        raw_agents: list[dict[str, Any]] = []
+        next_source_cache: dict[str, list[dict[str, Any]]] = {}
+        for src in ("terminal", "t3", "herdr"):
+            if source_ok.get(src, True):
+                src_rows = [dict(a) for a in by_source.get(src, [])]
+                next_source_cache[src] = [dict(a) for a in src_rows]
+                raw_agents.extend(src_rows)
+            else:
+                preserved = [dict(a) for a in cached_by_source.get(src, [])]
+                next_source_cache[src] = [dict(a) for a in preserved]
+                raw_agents.extend(preserved)
+
+        # Precompute unique T3 title matches so ambiguous titles never auto-ack the wrong thread
+        t3_match_ids: list[str] = []
+        if active_addr and active_title:
+            for a in raw_agents:
+                if (
+                    a["source"] == "t3"
+                    and a.get("address") == active_addr
+                    and title_matches_window(a.get("title", ""), active_title, a.get("project", ""))
+                ):
+                    t3_match_ids.append(a["id"])
+        unique_t3_viewing_id = t3_match_ids[0] if len(t3_match_ids) == 1 else ""
+
         new_map: dict[str, Any] = {}
         nudges: list[dict[str, Any]] = []
 
@@ -760,6 +929,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 st = "done"
                 a["status"] = "done"
 
+            prev_status_since = status_since
             if st != prev_st or not status_since:
                 if not prev_st and a.get("updatedAt"):
                     status_since = float(a["updatedAt"])
@@ -773,21 +943,18 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     acked_at = 0.0
 
             # Auto-acknowledge when user is actively viewing that terminal or T3 thread
-            t3_viewing = (
-                a["source"] == "t3"
-                and active_addr
-                and a.get("address") == active_addr
-                and title_matches_window(a.get("title", ""), active_title)
-            )
+            t3_viewing = a["source"] == "t3" and aid == unique_t3_viewing_id
             term_viewing = (
                 a["source"] == "terminal"
                 and active_addr
                 and a.get("address") == active_addr
             )
+            viewing = bool(term_viewing or t3_viewing)
             if (
-                (term_viewing or t3_viewing)
-                and st in ("done", "waiting")
+                viewing
+                and st in ("done", "waiting", "error")
                 and (now - status_since) > 3.0
+                and not stale_commit
             ):
                 acked_status = st
                 acked_at = now
@@ -804,10 +971,16 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             a["since"] = status_since
             a["age"] = fmt_age(now - status_since)
 
-            if emit_nudges and prev_st:
+            if emit_nudges and not stale_commit and prev_st:
                 ws_tag = f"WS {a['workspace']}" if a.get("workspace") else a["source"].upper()
-                kind_label = "T3 Code" if a["kind"] == "t3" else a["kind"].capitalize()
-                if st == "waiting" and prev_st != "waiting":
+                kind_names = {"t3": "T3 Code", "omp": "OMP", "pi": "Pi", "agy": "Agy", "claude": "Claude", "codex": "Codex", "herdr": "Herdr"}
+                kind_label = kind_names.get(a["kind"], a["kind"].capitalize())
+                fresh_idle_done = (
+                    st == "done"
+                    and prev_st == "idle"
+                    and float(a.get("updatedAt", 0) or 0) > prev_status_since + 1.0
+                )
+                if st == "waiting" and prev_st != "waiting" and not viewing:
                     nudges.append(
                         {
                             "appName": kind_label,
@@ -819,19 +992,24 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                         }
                     )
                     last_nudged = now
-                elif st == "error" and prev_st != "error":
+                elif st == "error" and prev_st != "error" and not viewing:
                     nudges.append(
                         {
                             "appName": kind_label,
                             "summary": a["title"][:60],
                             "body": f"{a['detail'] or 'Run failed'} · {ws_tag}",
-                            "kind": "critical",
+                            "kind": "error",
                             "timeoutMs": 9500,
                             "agentId": aid,
                         }
                     )
                     last_nudged = now
-                elif st == "done" and prev_st == "working" and not is_acked:
+                elif (
+                    st == "done"
+                    and (prev_st in ("working", "waiting") or fresh_idle_done)
+                    and not is_acked
+                    and not viewing
+                ):
                     nudges.append(
                         {
                             "appName": f"{kind_label} · Done",
@@ -847,6 +1025,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     live_alert
                     and st in ("waiting", "done")
                     and not is_acked
+                    and not viewing
                     and renudge_count < (MAX_RENUDGES if st == "waiting" else 1)
                     and (now - status_since) >= RENUDGE_INTERVAL_SEC
                     and (now - last_nudged) >= RENUDGE_INTERVAL_SEC
@@ -885,16 +1064,18 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             if s in counts:
                 counts[s] += 1
 
-        if emit_nudges:
+        if emit_nudges and not stale_commit:
             prev_counts = state.get("last_counts", {})
             state["agents"] = new_map
             state["last_counts"] = counts
+            state["last_source_agents"] = next_source_cache
+            state["last_commit_at"] = collected_at
             save_state(state)
             if acked_dirty:
                 save_acked(acked_map, now)
             if prev_counts != counts:
                 signal_waybar()
-        elif acked_dirty:
+        elif acked_dirty and not stale_commit:
             save_acked(acked_map, now)
 
     return {
@@ -940,21 +1121,81 @@ def cmd_waybar() -> None:
         text = "󰚩"
         cls = "idle"
 
-    lines = [f"{working} running · {urgent} needs you · {done} ready"]
+    lines = [html.escape(f"{working} running · {urgent} needs you · {done} ready")]
     shown = [a for a in agents if a["status"] != "idle"][:6]
     if shown:
         lines.append("")
         badge = {"waiting": "!", "error": "×", "done": "✓", "working": "●"}
         for a in shown:
             ws = f"WS{a['workspace']}" if a.get("workspace") else a["source"]
-            lines.append(f"{badge.get(a['status'], '·')} {a['title'][:38]}  ({ws} · {a['age']})")
+            lines.append(html.escape(f"{badge.get(a['status'], '·')} {a['title'][:38]}  ({ws} · {a['age']})"))
 
     print(json.dumps({"text": text, "tooltip": "\n".join(lines), "class": cls}, ensure_ascii=False))
 
 
+def _dispatch_hypr_ok(cmd: list[str]) -> bool:
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1.5)
+        return r.returncode == 0 and "error" not in (r.stdout + r.stderr).lower()
+    except Exception:
+        return False
+
+
+def _find_t3_bin() -> str:
+    candidates = [
+        os.environ.get("SWARMBAR_T3_BIN", "").strip(),
+        "/opt/t3code-bin/t3code",
+        shutil.which("t3code") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
 def cmd_focus(agent_id: str) -> None:
+    if os.environ.get("SWARMBAR_FIXTURE", "").strip():
+        return
+
     snap = build_snapshot(emit_nudges=False)
     target = next((a for a in snap["agents"] if a["id"] == agent_id), None)
+    if not target:
+        sys.exit(1)
+
+    dispatched = False
+    # 1. Switch workspace and focus exact Hyprland window (supports Hyprland Lua and classic syntax)
+    addr = target.get("address") or ""
+    ws = int(target.get("workspace") or 0)
+    if addr:
+        dispatched = _dispatch_hypr_ok(
+            ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})']
+        ) or _dispatch_hypr_ok(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"])
+    elif ws > 0:
+        dispatched = _dispatch_hypr_ok(
+            ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {ws} }})"]
+        ) or _dispatch_hypr_ok(["hyprctl", "dispatch", "workspace", str(ws)])
+
+    # 2. For T3 Code threads, deep-link directly into that exact thread
+    if target.get("source") == "t3" and target.get("threadId"):
+        env_id = get_t3_env_id()
+        t3_bin = _find_t3_bin()
+        if env_id and t3_bin:
+            url = f"t3code://threads/{env_id}/{target['threadId']}"
+            clean_env = {k: v for k, v in os.environ.items() if k != "ELECTRON_RUN_AS_NODE"}
+            try:
+                subprocess.Popen(
+                    [t3_bin, url],
+                    env=clean_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                dispatched = True
+            except Exception:
+                pass
+
+    if not dispatched:
+        sys.exit(1)
 
     now = time.time()
     with state_lock():
@@ -969,73 +1210,28 @@ def cmd_focus(agent_id: str) -> None:
         save_acked(acked_map, now)
     signal_waybar()
 
-    if not target:
-        return
-
-    # 1. Switch workspace and focus exact Hyprland window (supports Hyprland Lua and classic syntax)
-    addr = target.get("address") or ""
-    ws = int(target.get("workspace") or 0)
-    if addr:
-        r = subprocess.run(
-            ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if r.returncode != 0 or "error" in (r.stdout + r.stderr).lower():
-            subprocess.run(
-                ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    elif ws > 0:
-        r = subprocess.run(
-            ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {ws} }})"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if r.returncode != 0 or "error" in (r.stdout + r.stderr).lower():
-            subprocess.run(
-                ["hyprctl", "dispatch", "workspace", str(ws)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-    # 2. For T3 Code threads, deep-link directly into that exact thread
-    if target.get("source") == "t3" and target.get("threadId"):
-        env_id = get_t3_env_id()
-        if env_id:
-            url = f"t3code://threads/{env_id}/{target['threadId']}"
-            clean_env = {k: v for k, v in os.environ.items() if k != "ELECTRON_RUN_AS_NODE"}
-            try:
-                subprocess.Popen(
-                    ["/opt/t3code-bin/t3code", url],
-                    env=clean_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except Exception:
-                pass
-
 
 def cmd_ack(agent_id: str) -> None:
+    if os.environ.get("SWARMBAR_FIXTURE", "").strip():
+        return
     now = time.time()
     with state_lock():
         state = load_state()
-        acked_map = load_acked(now)
         entry = state.get("agents", {}).get(agent_id)
-        if entry:
-            entry["acked_status"] = entry.get("status", "")
-            entry["acked_at"] = now
-            save_state(state)
+        if not entry:
+            return
+        acked_map = load_acked(now)
+        entry["acked_status"] = entry.get("status", "")
+        entry["acked_at"] = now
+        save_state(state)
         acked_map[agent_id] = now
         save_acked(acked_map, now)
     signal_waybar()
 
 
 def cmd_ack_all() -> None:
+    if os.environ.get("SWARMBAR_FIXTURE", "").strip():
+        return
     snap = build_snapshot(emit_nudges=False)
     now = time.time()
     with state_lock():
@@ -1119,6 +1315,7 @@ def cmd_hook(event: str) -> None:
 
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
     safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in session_id)[:64]
+    now_ts = time.time()
     rec = {
         "session_id": session_id,
         "kind": payload.get("kind", "claude"),
@@ -1128,10 +1325,656 @@ def cmd_hook(event: str) -> None:
         "pid": os.getppid(),
         "agent_pid": agent_pid,
         "ancestors": ancestors,
-        "ts": time.time(),
+        "ts": now_ts,
     }
-    _atomic_write_json(HOOKS_DIR / f"{safe_id}.json", rec)
+    target = HOOKS_DIR / f"{safe_id}.json"
+    try:
+        if target.exists():
+            prev = json.loads(target.read_text(encoding="utf-8"))
+            if float(prev.get("ts", 0)) > now_ts:
+                return
+    except Exception:
+        pass
+    _atomic_write_json(target, rec)
     signal_waybar()
+
+
+# T3 Code spawn discovery and background launch
+
+SPAWN_SAFE_RE = re.compile(r"^[\w.:/@+=-]{1,200}$")
+SPAWN_PROJECT_ID_RE = re.compile(r"^[\w.:@+=-]{1,200}$")
+EFFORT_OPTION_IDS = ("effort", "reasoningEffort", "thought_level", "thinking")
+DRIVER_LABELS = {
+    "claudeAgent": "Claude",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "opencode": "OpenCode",
+    "acpRegistry": "ACP",
+    "cursor": "Cursor",
+    "grok": "Grok",
+    "pi": "Pi",
+    "kiro": "Kiro",
+}
+DRIVER_DEFAULT_EFFORT_ID = {
+    "claudeAgent": "effort",
+    "codex": "reasoningEffort",
+    "antigravity": "thought_level",
+}
+DEFAULT_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"]
+UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+
+
+def _find_t3_cli() -> tuple[list[str], dict[str, str]]:
+    """Return (argv_prefix, extra_env) for the official t3 CLI, or ([], {})."""
+    env_cli = os.environ.get("SWARMBAR_T3_CLI", "").strip()
+    candidates = [
+        env_cli,
+        str(T3_HOME / "bin/t3"),
+        shutil.which("t3") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return [c], {}
+
+    t3_bin = _find_t3_bin()
+    if t3_bin:
+        asar_file = Path(t3_bin).resolve().parent / "resources/app.asar"
+        if asar_file.is_file():
+            return [t3_bin, str(asar_file / "apps/server/dist/bin.mjs")], {"ELECTRON_RUN_AS_NODE": "1"}
+    return [], {}
+
+
+def _t3_server_up() -> bool:
+    try:
+        data = json.loads(T3_RUNTIME_FILE.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+        return pid > 0 and Path(f"/proc/{pid}").exists()
+    except Exception:
+        return False
+
+
+def _load_spawn_state() -> dict[str, Any]:
+    try:
+        d = json.loads(SPAWN_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+def _save_spawn_state(state: dict[str, Any]) -> None:
+    try:
+        PERSIST_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(SPAWN_STATE_FILE, state)
+    except Exception:
+        pass
+
+
+def _shorten_home(path_str: str) -> str:
+    home = str(Path.home())
+    if path_str == home:
+        return "~"
+    if path_str.startswith(home + "/"):
+        return "~" + path_str[len(home):]
+    return path_str
+
+
+def _parse_manifest_models() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Return (models_by_driver_slug, effort_meta_by_driver_slug) from model-manifest.json."""
+    models_map: dict[tuple[str, str], dict[str, Any]] = {}
+    effort_map: dict[tuple[str, str], dict[str, Any]] = {}
+    try:
+        raw = json.loads(T3_MANIFEST_FILE.read_text(encoding="utf-8"))
+        providers = raw.get("manifest", {}).get("providers", {})
+        if not isinstance(providers, dict):
+            return models_map, effort_map
+        for driver, pinfo in providers.items():
+            if not isinstance(pinfo, dict):
+                continue
+            profiles = pinfo.get("profiles") or {}
+            for m in pinfo.get("models") or []:
+                slug = str(m.get("slug") or m.get("id") or "").strip()
+                if not slug:
+                    continue
+                models_map[(driver, slug)] = m
+                prof_name = str(m.get("profile") or "")
+                prof = profiles.get(prof_name) if isinstance(profiles, dict) else None
+                descs = (prof or {}).get("capabilities", {}).get("optionDescriptors") or []
+                for desc in descs:
+                    oid = str(desc.get("id") or "")
+                    if oid not in EFFORT_OPTION_IDS:
+                        continue
+                    injected = set(desc.get("promptInjectedValues") or [])
+                    levels: list[str] = []
+                    default_val = ""
+                    for opt in desc.get("options") or []:
+                        val = str(opt.get("id") or "").strip()
+                        if not val or val in injected:
+                            continue
+                        levels.append(val)
+                        if opt.get("isDefault") and not default_val:
+                            default_val = val
+                    if levels:
+                        effort_map[(driver, slug)] = {
+                            "id": oid,
+                            "default": default_val or levels[0],
+                            "levels": levels,
+                        }
+                        break
+    except Exception:
+        pass
+    return models_map, effort_map
+
+
+def _format_model_label(driver: str, slug: str, manifest_entry: dict[str, Any] | None) -> tuple[str, str]:
+    """Return (label, sub) for display in the Swarmbar model chip and picker."""
+    if manifest_entry and manifest_entry.get("name"):
+        name = str(manifest_entry["name"]).strip()
+        drv_word = DRIVER_LABELS.get(driver, "")
+        if drv_word and name.lower().startswith(drv_word.lower() + " "):
+            stripped = name[len(drv_word) + 1:].strip()
+            if stripped:
+                return stripped, ""
+        return name, ""
+    if "/" in slug:
+        prefix, tail = slug.rsplit("/", 1)
+        return tail.strip() or slug, prefix.strip()
+    return slug, ""
+
+
+def _extract_effort_from_options(opts_raw: Any) -> tuple[str, str]:
+    """Extract (option_id, option_value) from a T3 modelSelection.options array or dict."""
+    if isinstance(opts_raw, dict):
+        for oid in EFFORT_OPTION_IDS:
+            val = opts_raw.get(oid)
+            if isinstance(val, str) and val.strip():
+                return oid, val.strip()
+    elif isinstance(opts_raw, list):
+        for entry in opts_raw:
+            if not isinstance(entry, dict):
+                continue
+            oid = str(entry.get("id") or "")
+            val = entry.get("value")
+            if oid in EFFORT_OPTION_IDS and isinstance(val, str) and val.strip():
+                return oid, val.strip()
+    return "", ""
+
+
+def build_spawn_meta() -> dict[str, Any]:
+    cli_cmd, _ = _find_t3_cli()
+    if not cli_cmd:
+        return {
+            "version": 1,
+            "available": False,
+            "serverUp": False,
+            "reason": "T3 Code CLI not found",
+            "defaults": {"projectId": "", "modelKey": ""},
+            "projects": [],
+            "models": [],
+        }
+    if not T3_DB.exists():
+        return {
+            "version": 1,
+            "available": False,
+            "serverUp": False,
+            "reason": "T3 Code database not found",
+            "defaults": {"projectId": "", "modelKey": ""},
+            "projects": [],
+            "models": [],
+        }
+
+    server_up = _t3_server_up()
+    spawn_state = _load_spawn_state()
+    last_proj_id = str(spawn_state.get("projectId") or "")
+    last_model_key = str(spawn_state.get("modelKey") or "")
+    per_model_opts = spawn_state.get("perModel") if isinstance(spawn_state.get("perModel"), dict) else {}
+
+    # Read settings.json (providerInstances, favorites, providerModelPreferences)
+    settings: dict[str, Any] = {}
+    try:
+        loaded_settings = json.loads(T3_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(loaded_settings, dict):
+            settings = loaded_settings
+    except Exception:
+        settings = {}
+
+    raw_instances = settings.get("providerInstances") if isinstance(settings.get("providerInstances"), dict) else {}
+    enabled_instances: dict[str, dict[str, Any]] = {}
+    driver_counts: dict[str, int] = {}
+    for inst_id, cfg in raw_instances.items():
+        if not isinstance(cfg, dict):
+            continue
+        # Missing 'enabled' key means enabled (how built-in codex is stored)
+        if cfg.get("enabled") is False:
+            continue
+        driver = str(cfg.get("driver") or inst_id)
+        disp = str(cfg.get("displayName") or "").strip() or DRIVER_LABELS.get(driver, inst_id)
+        enabled_instances[inst_id] = {"driver": driver, "label": disp}
+        driver_counts[driver] = driver_counts.get(driver, 0) + 1
+
+    hidden_by_provider: dict[str, set[str]] = {}
+    prefs = settings.get("providerModelPreferences") if isinstance(settings.get("providerModelPreferences"), dict) else {}
+    for prov_key, pval in prefs.items():
+        if isinstance(pval, dict) and isinstance(pval.get("hiddenModels"), list):
+            hidden_by_provider[prov_key] = {str(x) for x in pval["hiddenModels"]}
+
+    favorites_order: list[tuple[str, str]] = []
+    favorites_set: set[tuple[str, str]] = set()
+    raw_favorites = settings.get("favorites") if isinstance(settings.get("favorites"), list) else []
+    for fav in raw_favorites:
+        if not isinstance(fav, dict):
+            continue
+        p = str(fav.get("provider") or "").strip()
+        m = str(fav.get("model") or "").strip()
+        if p and m and m != "default" and p in enabled_instances and _valid_spawn_token(p) and _valid_spawn_token(m):
+            driver = enabled_instances[p]["driver"]
+            if m in hidden_by_provider.get(p, set()) or m in hidden_by_provider.get(driver, set()):
+                continue
+            pair = (p, m)
+            if pair not in favorites_set:
+                favorites_set.add(pair)
+                favorites_order.append(pair)
+
+    manifest_models, manifest_effort = _parse_manifest_models()
+
+    import sqlite3
+    projects: list[dict[str, Any]] = []
+    recent_models: dict[tuple[str, str], dict[str, Any]] = {}
+    now = time.time()
+    cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 * 86400))
+
+    try:
+        conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.6)
+        conn.row_factory = sqlite3.Row
+
+        proj_rows = conn.execute(
+            """
+            SELECT
+              p.project_id,
+              p.title,
+              p.workspace_root,
+              MAX(CASE WHEN t.thread_id IS NOT NULL THEN t.created_at ELSE NULL END) AS last_created
+            FROM projection_projects p
+            LEFT JOIN orchestration_v2_projection_threads t
+              ON t.project_id = p.project_id
+             AND t.deleted_at IS NULL
+             AND t.archived_at IS NULL
+             AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+            WHERE p.deleted_at IS NULL
+            GROUP BY p.project_id
+            ORDER BY last_created DESC NULLS LAST, p.title ASC
+            """
+        ).fetchall()
+
+        scratch_id = ""
+        for r in proj_rows:
+            pid = str(r["project_id"])
+            title = str(r["title"] or "").strip() or Path(str(r["workspace_root"] or "")).name or pid
+            wroot = str(r["workspace_root"] or "")
+            is_scratch = (title.lower() == "no project") or wroot.rstrip("/").endswith("/.t3/scratch")
+            if is_scratch and not scratch_id:
+                scratch_id = pid
+            projects.append(
+                {
+                    "id": pid,
+                    "title": "Scratch" if is_scratch else title,
+                    "path": _shorten_home(wroot),
+                    "scratch": is_scratch,
+                    "lastUsedAt": int(parse_iso(r["last_created"])),
+                }
+            )
+
+        # Rank projects: last-used in spawn.json first, then MAX(created_at) descending; cap at 40 (always keep scratch)
+        projects.sort(key=lambda x: (0 if x["id"] == last_proj_id else 1, -x["lastUsedAt"], x["title"].lower()))
+        if len(projects) > 40:
+            kept = projects[:40]
+            if scratch_id and not any(p["id"] == scratch_id for p in kept):
+                sc = next((p for p in projects if p["id"] == scratch_id), None)
+                if sc:
+                    kept[-1] = sc
+            projects = kept
+
+        # Discover models from root threads created in the last 30 days, ranked by created_at DESC
+        thread_rows = conn.execute(
+            """
+            SELECT
+              COALESCE(t.provider_instance_id, t.default_provider) AS inst_id,
+              json_extract(t.payload_json, '$.modelSelection.model') AS model_slug,
+              json_extract(t.payload_json, '$.modelSelection.options') AS options_json,
+              t.created_at
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+              AND t.created_at >= ?
+            ORDER BY t.created_at DESC
+            """,
+            (cutoff_iso,),
+        ).fetchall()
+        conn.close()
+
+        for r in thread_rows:
+            inst_id = str(r["inst_id"] or "").strip()
+            slug = str(r["model_slug"] or "").strip()
+            if (
+                not inst_id
+                or not slug
+                or slug == "default"
+                or inst_id not in enabled_instances
+                or not _valid_spawn_token(inst_id)
+                or not _valid_spawn_token(slug)
+            ):
+                continue
+            driver = enabled_instances[inst_id]["driver"]
+            if slug in hidden_by_provider.get(inst_id, set()) or slug in hidden_by_provider.get(driver, set()):
+                continue
+            pair = (inst_id, slug)
+            created_ts = int(parse_iso(r["created_at"]))
+            opt_id, opt_val = "", ""
+            if r["options_json"]:
+                try:
+                    opt_id, opt_val = _extract_effort_from_options(json.loads(r["options_json"]))
+                except Exception:
+                    pass
+            if pair not in recent_models:
+                recent_models[pair] = {
+                    "lastUsedAt": created_ts,
+                    "effortId": opt_id,
+                    "effortVal": opt_val,
+                    "seenLevels": [opt_val] if opt_val else [],
+                }
+            else:
+                if created_ts > recent_models[pair]["lastUsedAt"]:
+                    recent_models[pair]["lastUsedAt"] = created_ts
+                if opt_val and not recent_models[pair]["effortVal"]:
+                    recent_models[pair]["effortId"] = opt_id
+                    recent_models[pair]["effortVal"] = opt_val
+                if opt_val and opt_val not in recent_models[pair]["seenLevels"]:
+                    recent_models[pair]["seenLevels"].append(opt_val)
+    except Exception:
+        return {
+            "version": 1,
+            "available": False,
+            "serverUp": server_up,
+            "reason": "Could not read T3 Code database",
+            "defaults": {"projectId": "", "modelKey": ""},
+            "projects": [],
+            "models": [],
+        }
+
+    # Build ordered model list: spawn.json last-used -> recent root threads by created_at -> unused favorites
+    ordered_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    if "/" in last_model_key:
+        lp, lm = last_model_key.split("/", 1)
+        if (lp, lm) in recent_models or (lp, lm) in favorites_set:
+            ordered_pairs.append((lp, lm))
+            seen_pairs.add((lp, lm))
+
+    for pair, _meta in sorted(recent_models.items(), key=lambda kv: -kv[1]["lastUsedAt"]):
+        if pair not in seen_pairs:
+            ordered_pairs.append(pair)
+            seen_pairs.add(pair)
+
+    for pair in favorites_order:
+        if pair not in seen_pairs:
+            ordered_pairs.append(pair)
+            seen_pairs.add(pair)
+
+    models_out: list[dict[str, Any]] = []
+    for inst_id, slug in ordered_pairs[:24]:
+        inst_info = enabled_instances[inst_id]
+        driver = inst_info["driver"]
+        key = f"{inst_id}/{slug}"
+        m_entry = manifest_models.get((driver, slug))
+        label, sub = _format_model_label(driver, slug, m_entry)
+        hist = recent_models.get((inst_id, slug), {})
+        m_eff = manifest_effort.get((driver, slug))
+
+        saved_opts = per_model_opts.get(key) if isinstance(per_model_opts.get(key), dict) else {}
+        saved_oid, saved_oval = _extract_effort_from_options(saved_opts)
+        hist_oid = str(hist.get("effortId") or "")
+        hist_oval = str(hist.get("effortVal") or "")
+
+        effort_obj: dict[str, Any] | None = None
+        if m_eff:
+            levels = list(m_eff["levels"])
+            for sv in hist.get("seenLevels") or []:
+                if sv and sv not in levels:
+                    levels.append(sv)
+            val = saved_oval or hist_oval or m_eff["default"]
+            if val and val not in levels:
+                levels.append(val)
+            effort_obj = {"id": m_eff["id"], "value": val, "levels": levels}
+        elif saved_oid or hist_oid:
+            oid = saved_oid or hist_oid or DRIVER_DEFAULT_EFFORT_ID.get(driver, "effort")
+            val = saved_oval or hist_oval
+            levels = list(DEFAULT_EFFORT_LEVELS)
+            for sv in (hist.get("seenLevels") or []) + ([val] if val else []):
+                if sv and sv not in levels:
+                    levels.append(sv)
+            effort_obj = {"id": oid, "value": val, "levels": levels}
+
+        models_out.append(
+            {
+                "key": key,
+                "provider": inst_id,
+                "model": slug,
+                "label": label,
+                "sub": sub,
+                "instance": inst_info["label"],
+                "ambiguous": driver_counts.get(driver, 0) >= 2,
+                "favorite": (inst_id, slug) in favorites_set,
+                "effort": effort_obj,
+            }
+        )
+
+    default_proj = ""
+    if last_proj_id and any(p["id"] == last_proj_id for p in projects):
+        default_proj = last_proj_id
+    else:
+        sc = next((p["id"] for p in projects if p["scratch"]), "")
+        default_proj = sc or (projects[0]["id"] if projects else "")
+
+    default_model = ""
+    if last_model_key and any(m["key"] == last_model_key for m in models_out):
+        default_model = last_model_key
+    elif models_out:
+        default_model = models_out[0]["key"]
+
+    return {
+        "version": 1,
+        "available": True,
+        "serverUp": server_up,
+        "reason": "" if server_up else "T3 Code is not running",
+        "defaults": {
+            "projectId": default_proj,
+            "modelKey": default_model,
+        },
+        "projects": projects,
+        "models": models_out,
+    }
+
+
+def _valid_spawn_token(val: str) -> bool:
+    return bool(val and not val.startswith("-") and SPAWN_SAFE_RE.match(val))
+
+
+def _valid_project_id(val: str) -> bool:
+    return bool(
+        val
+        and val not in (".", "..")
+        and not val.startswith("-")
+        and SPAWN_PROJECT_ID_RE.match(val)
+    )
+
+
+def _extract_thread_id(stdout_text: str) -> str:
+    txt = (stdout_text or "").strip()
+    if not txt:
+        return ""
+    for line in reversed(txt.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                for key in ("threadId", "id"):
+                    if isinstance(obj.get(key), str) and obj[key].strip():
+                        return obj[key].strip()
+                th = obj.get("thread")
+                if isinstance(th, dict):
+                    for key in ("threadId", "id"):
+                        if isinstance(th.get(key), str) and th[key].strip():
+                            return th[key].strip()
+        except Exception:
+            pass
+    m = UUID_RE.search(txt)
+    return m.group(0) if m else ""
+
+
+def _emit_spawn_result(obj: dict[str, Any], code: int) -> None:
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+def cmd_spawn(payload_arg: str = "") -> None:
+    raw = payload_arg
+    if not raw:
+        try:
+            if not sys.stdin.isatty():
+                line = sys.stdin.readline()
+                if line and line.strip().startswith("{") and line.strip().endswith("}"):
+                    raw = line
+                else:
+                    raw = line + sys.stdin.read()
+        except Exception:
+            raw = ""
+    if not raw or not raw.strip():
+        _emit_spawn_result({"ok": False, "code": "bad_request", "message": "Empty spawn payload"}, 1)
+
+    try:
+        req = json.loads(raw)
+        if not isinstance(req, dict):
+            raise ValueError("payload must be an object")
+    except Exception as e:
+        _emit_spawn_result({"ok": False, "code": "bad_request", "message": f"Invalid JSON: {e}"[:200]}, 1)
+
+    project_id = str(req.get("projectId") or "").strip()
+    provider = str(req.get("provider") or "").strip()
+    model = str(req.get("model") or "").strip()
+    prompt = str(req.get("prompt") or "").strip()
+    project_title = str(req.get("projectTitle") or "").strip()
+    options_in = req.get("options") if isinstance(req.get("options"), dict) else {}
+
+    if not prompt:
+        _emit_spawn_result({"ok": False, "code": "bad_request", "message": "Prompt is empty"}, 1)
+    if not _valid_project_id(project_id):
+        _emit_spawn_result({"ok": False, "code": "bad_request", "message": "Invalid project id"}, 1)
+    if not _valid_spawn_token(provider) or not _valid_spawn_token(model):
+        _emit_spawn_result({"ok": False, "code": "bad_request", "message": "Invalid provider or model"}, 1)
+
+    option_args: list[str] = []
+    clean_options: dict[str, str] = {}
+    for k, v in options_in.items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if not ks or not vs:
+            continue
+        pair_str = f"{ks}={vs}"
+        if not _valid_spawn_token(ks) or not _valid_spawn_token(vs) or not SPAWN_SAFE_RE.match(pair_str):
+            _emit_spawn_result({"ok": False, "code": "bad_request", "message": f"Invalid option: {ks}"[:200]}, 1)
+        option_args.extend(["--option", pair_str])
+        clean_options[ks] = vs
+
+    t0 = time.time()
+    if os.environ.get("SWARMBAR_FIXTURE", "").strip():
+        _emit_spawn_result(
+            {
+                "ok": True,
+                "threadId": "demo-spawn-01",
+                "agentId": "t3:demo-spawn-01",
+                "projectTitle": project_title or "demo",
+                "ms": int((time.time() - t0) * 1000),
+            },
+            0,
+        )
+
+    cli_cmd, extra_env = _find_t3_cli()
+    if not cli_cmd:
+        _emit_spawn_result({"ok": False, "code": "no_t3", "message": "T3 Code CLI not found"}, 1)
+    if not _t3_server_up():
+        _emit_spawn_result({"ok": False, "code": "server_down", "message": "T3 Code is not running"}, 1)
+
+    cmd = [
+        *cli_cmd,
+        "thread",
+        "start",
+        "--json",
+        "--generate-title",
+        "--provider",
+        provider,
+        "--model",
+        model,
+        *option_args,
+        project_id,
+        "-",
+    ]
+    run_env = os.environ.copy()
+    run_env.update(extra_env)
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            env=run_env,
+        )
+    except subprocess.TimeoutExpired:
+        _emit_spawn_result({"ok": False, "code": "timeout", "message": "Timed out waiting for T3 Code"}, 1)
+    except Exception as e:
+        _emit_spawn_result({"ok": False, "code": "t3_error", "message": str(e)[:200]}, 1)
+
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or "Failed to start thread").strip()
+        first_line = err_text.splitlines()[0].strip()[:200] if err_text else "Failed to start thread"
+        low = err_text.lower()
+        err_code = "server_down" if ("no running t3 code server" in low or "econnrefused" in low) else "t3_error"
+        _emit_spawn_result({"ok": False, "code": err_code, "message": first_line}, 1)
+
+    tid = _extract_thread_id(proc.stdout)
+    model_key = f"{provider}/{model}"
+    st = _load_spawn_state()
+    per_model = st.get("perModel") if isinstance(st.get("perModel"), dict) else {}
+    if clean_options:
+        per_model[model_key] = clean_options
+    _save_spawn_state(
+        {
+            "version": 1,
+            "projectId": project_id,
+            "modelKey": model_key,
+            "perModel": per_model,
+            "at": int(time.time()),
+        }
+    )
+    signal_waybar()
+
+    _emit_spawn_result(
+        {
+            "ok": True,
+            "threadId": tid,
+            "agentId": f"t3:{tid}" if tid else "",
+            "projectTitle": project_title,
+            "ms": int((time.time() - t0) * 1000),
+        },
+        0,
+    )
 
 
 def main() -> None:
@@ -1148,6 +1991,15 @@ def main() -> None:
         cmd_ack_all()
     elif cmd == "hook" and len(sys.argv) > 2:
         cmd_hook(sys.argv[2])
+    elif cmd == "spawn-meta":
+        print(json.dumps(build_spawn_meta(), ensure_ascii=False))
+    elif cmd == "spawn":
+        payload_arg = ""
+        if len(sys.argv) >= 4 and sys.argv[2] == "--payload":
+            payload_arg = sys.argv[3]
+        elif len(sys.argv) >= 3 and sys.argv[2] != "--payload":
+            payload_arg = sys.argv[2]
+        cmd_spawn(payload_arg)
     else:
         print(json.dumps({"error": f"unknown command: {cmd}"}))
         sys.exit(1)

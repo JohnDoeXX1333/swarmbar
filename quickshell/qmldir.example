@@ -1,5 +1,6 @@
 singleton Theme 1.0 Theme.qml
 singleton Swarm 1.0 Swarm.qml
 SwarmGlyph 1.0 SwarmGlyph.qml
+SpawnComposer 1.0 SpawnComposer.qml
 NotificationsOverlay 1.0 NotificationsOverlay.qml
 AgentsOverlay 1.0 AgentsOverlay.qml

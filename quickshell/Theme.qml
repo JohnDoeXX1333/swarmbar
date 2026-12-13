@@ -58,7 +58,7 @@ Singleton {
 
     FileView {
         id: themeFile
-        path: Quickshell.env("HOME") + "/.config/quickshell/theme.json"
+        path: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/quickshell/theme.json"
         watchChanges: true
         preload: true
         onLoaded: root.applyJson(text())

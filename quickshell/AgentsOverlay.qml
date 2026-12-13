@@ -12,9 +12,21 @@ Scope {
     property bool pendingRefresh: false
     property bool searchOpen: false
     property bool themePickerOpen: false
+    property bool composeOpen: false
+    property bool composeDirect: false
+    property bool spawnAvailable: false
+    property bool spawning: false
+    property string pendingSpawnPayload: ""
+    property string lastSubmittedPrompt: ""
+    property string spawnError: ""
+    property var spawnMeta: ({ available: false, serverUp: true, reason: "", defaults: {}, projects: [], models: [] })
+    property string lastSpawnSummary: ""
     property string activeFilter: "all" // "all" | "waiting" | "working" | "done" | "idle"
     property string searchQuery: ""
     property int selectedIndex: 0
+    property string selectedAgentId: ""
+    property double kbNavUntilMs: 0
+    property var actionQueue: ([])
 
     property int waitingCount: 0
     property int errorCount: 0
@@ -25,7 +37,7 @@ Scope {
 
     signal agentNudge(string appName, string summary, string body, string kind, int timeoutMs, string agentId)
 
-    readonly property string helperPath: Quickshell.env("HOME") + "/.config/quickshell/agent-radar.py"
+    readonly property string helperPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/quickshell/agent-radar.py"
 
     ListModel { id: visibleModel }
     property var allActiveItems: ([])
@@ -62,11 +74,15 @@ Scope {
             activeFilter = "all"
             searchOpen = false
             themePickerOpen = false
+            composeOpen = false
+            composeDirect = false
             searchQuery = ""
             if (searchInput) searchInput.text = ""
             selectedIndex = 0
+            selectedAgentId = ""
             listFlick.contentY = 0
             refreshNow()
+            if (!spawnAvailable) refreshSpawnMeta()
             open = true
             navFocusTimer.restart()
         }
@@ -76,13 +92,76 @@ Scope {
         open = false
         searchOpen = false
         themePickerOpen = false
+        composeOpen = false
+        composeDirect = false
         searchQuery = ""
         if (searchInput) searchInput.text = ""
     }
 
+    function refreshSpawnMeta() {
+        if (spawnMetaProc.running) return
+        spawnMetaProc.running = true
+    }
+
+    function openSpawn(direct) {
+        refreshSpawnMeta()
+        if (!spawnAvailable && spawnMeta && spawnMeta.reason && spawnMeta.reason.length > 0 && !spawnMeta.available) {
+            if (direct) {
+                agentsScope.agentNudge("Swarmbar", "T3 Code not found", spawnMeta.reason, "critical", 4500, "")
+            }
+            return
+        }
+        if (open && composeOpen) {
+            if (spawnComposer) spawnComposer.focusPrompt()
+            return
+        }
+        searchOpen = false
+        themePickerOpen = false
+        composeDirect = !!direct
+        composeOpen = true
+        if (spawnComposer) spawnComposer.resetSessionFlags()
+        open = true
+        navFocusTimer.restart()
+    }
+
+    function closeSpawn() {
+        if (composeDirect) {
+            close()
+        } else {
+            composeOpen = false
+            navFocusTimer.restart()
+        }
+    }
+
+    function finishSpawnFailure(msg) {
+        spawnWatchdog.stop()
+        spawning = false
+        pendingSpawnPayload = ""
+        spawnError = msg || "Could not start agent"
+        agentsScope.agentNudge("Swarmbar", "Spawn failed", spawnError, "critical", 6000, "")
+    }
+
+    function submitSpawn(payload) {
+        if (spawning || !payload) return
+        spawning = true
+        spawnError = ""
+        lastSubmittedPrompt = (payload.prompt || "").trim()
+        const firstLine = lastSubmittedPrompt.split("\n")[0].trim()
+        lastSpawnSummary = firstLine.length > 56 ? (firstLine.slice(0, 56) + "...") : firstLine
+        pendingSpawnPayload = JSON.stringify(payload)
+        close()
+        spawnWatchdog.restart()
+        spawnProc.stdinEnabled = true
+        spawnProc.command = ["python3", helperPath, "spawn"]
+        spawnProc.running = true
+    }
+
+    Component.onCompleted: refreshSpawnMeta()
+
     function openSearch() {
         themePickerOpen = false
         searchOpen = true
+        if (searchInput) searchInput.forceActiveFocus()
         searchFocusTimer.restart()
     }
 
@@ -104,52 +183,64 @@ Scope {
         pollProc.running = true
     }
 
+    function enqueueAction(cmd) {
+        const q = actionQueue.slice()
+        q.push(cmd)
+        actionQueue = q
+        drainActionQueue()
+    }
+
+    function drainActionQueue() {
+        if (actionProc.running || actionQueue.length === 0) return
+        const nextCmd = actionQueue[0]
+        actionQueue = actionQueue.slice(1)
+        actionProc.command = nextCmd
+        actionProc.running = true
+    }
+
     function focusAgent(agentId) {
         if (!agentId) return
-        actionProc.command = ["python3", helperPath, "focus", agentId]
-        actionProc.running = false
-        actionProc.running = true
+        enqueueAction(["python3", helperPath, "focus", agentId])
         close()
-        refreshSoon.restart()
     }
 
     function ackAgent(agentId) {
         if (!agentId) return
-        actionProc.command = ["python3", helperPath, "ack", agentId]
-        actionProc.running = false
-        actionProc.running = true
+        enqueueAction(["python3", helperPath, "ack", agentId])
         resolveToast(agentId)
-        refreshSoon.restart()
     }
 
     function ackAll() {
-        actionProc.command = ["python3", helperPath, "ack-all"]
-        actionProc.running = false
-        actionProc.running = true
+        enqueueAction(["python3", helperPath, "ack-all"])
         for (const id in attentionIds) resolveToast(id)
-        refreshSoon.restart()
     }
 
     function setFilter(f) {
         activeFilter = f
         selectedIndex = 0
+        selectedAgentId = ""
         rebuildVisible()
     }
 
-    function cycleFilter() {
+    function cycleFilter(delta) {
+        const step = delta === -1 ? -1 : 1
         const order = ["all"]
         if (waitingCount + errorCount > 0) order.push("waiting")
         if (workingCount > 0) order.push("working")
         if (doneCount > 0) order.push("done")
         if (idleCount > 0) order.push("idle")
         const idx = order.indexOf(activeFilter)
-        setFilter(order[(idx + 1) % order.length])
+        const base = idx >= 0 ? idx : 0
+        setFilter(order[(base + step + order.length) % order.length])
     }
 
     function moveSelection(delta) {
         const n = visibleModel.count
         if (n <= 0) return
+        kbNavUntilMs = Date.now() + 250
         selectedIndex = (selectedIndex + delta + n) % n
+        const row = visibleModel.get(selectedIndex)
+        selectedAgentId = (row && row.agentId) ? row.agentId : ""
         ensureSelectedVisible()
     }
 
@@ -299,6 +390,7 @@ Scope {
                 title: a.title,
                 project: a.project,
                 status: a.status,
+                acked: !!a.acked,
                 detail: a.detail,
                 workspace: a.workspace,
                 age: a.age,
@@ -310,8 +402,28 @@ Scope {
         }
 
         syncListModel(visibleModel, out)
-        if (selectedIndex >= visibleModel.count) {
-            selectedIndex = Math.max(0, visibleModel.count - 1)
+        if (visibleModel.count === 0) {
+            selectedIndex = 0
+            selectedAgentId = ""
+        } else {
+            let found = -1
+            if (selectedAgentId.length > 0) {
+                for (let k = 0; k < visibleModel.count; k++) {
+                    if (visibleModel.get(k).agentId === selectedAgentId) {
+                        found = k
+                        break
+                    }
+                }
+            }
+            if (found >= 0) {
+                selectedIndex = found
+            } else {
+                if (selectedIndex >= visibleModel.count || selectedIndex < 0) {
+                    selectedIndex = Math.max(0, Math.min(selectedIndex, visibleModel.count - 1))
+                }
+                const curRow = visibleModel.get(selectedIndex)
+                selectedAgentId = (curRow && curRow.agentId) ? curRow.agentId : ""
+            }
         }
     }
 
@@ -327,6 +439,16 @@ Scope {
             idleCount = c.idle || 0
             totalCount = c.total || 0
 
+            // Reset filter when the selected bucket empties so other active agents remain visible
+            if (
+                (activeFilter === "waiting" && (waitingCount + errorCount) === 0) ||
+                (activeFilter === "working" && workingCount === 0) ||
+                (activeFilter === "done" && doneCount === 0) ||
+                (activeFilter === "idle" && idleCount === 0)
+            ) {
+                activeFilter = "all"
+            }
+
             const activeArr = []
             const idleArr = []
 
@@ -334,7 +456,7 @@ Scope {
             const arr = d.agents || []
             for (let i = 0; i < arr.length; i++) {
                 const a = arr[i]
-                if (a.status === "waiting" || a.status === "error") nowAttention[a.id || ""] = true
+                if ((a.status === "waiting" || a.status === "error") && !a.acked) nowAttention[a.id || ""] = true
                 const item = {
                     agentId: a.id || "",
                     source: a.source || "",
@@ -342,6 +464,7 @@ Scope {
                     title: a.title || "Untitled",
                     project: a.project || "",
                     status: a.status || "idle",
+                    acked: !!a.acked,
                     detail: a.detail || "",
                     workspace: a.workspace || 0,
                     age: a.age || ""
@@ -406,7 +529,16 @@ Scope {
         }
     }
 
-    Process { id: actionProc }
+    Process {
+        id: actionProc
+        onExited: {
+            if (agentsScope.actionQueue.length > 0) {
+                agentsScope.drainActionQueue()
+            } else {
+                refreshSoon.restart()
+            }
+        }
+    }
 
     Timer {
         id: pollTimer
@@ -423,10 +555,104 @@ Scope {
         onTriggered: agentsScope.refreshNow()
     }
 
+    Process {
+        id: spawnMetaProc
+        command: ["python3", helperPath, "spawn-meta"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const raw = (this.text || "").trim()
+                if (!raw) return
+                try {
+                    const m = JSON.parse(raw)
+                    agentsScope.spawnMeta = m
+                    agentsScope.spawnAvailable = !!m.available
+                    if (spawnComposer) spawnComposer.applyMeta(m)
+                } catch (e) {
+                    console.warn("AgentsOverlay spawn-meta error:", e)
+                }
+            }
+        }
+    }
+
+    Process {
+        id: spawnProc
+        stdinEnabled: true
+        onStarted: {
+            if (agentsScope.pendingSpawnPayload.length > 0) {
+                write(agentsScope.pendingSpawnPayload + "\n")
+                agentsScope.pendingSpawnPayload = ""
+            }
+        }
+        onRunningChanged: {
+            if (!running && agentsScope.spawning) {
+                // Covers exec failures (e.g. missing python3) where streamFinished never fires
+                spawnExitFallback.restart()
+            }
+        }
+        stdout: StdioCollector {
+            onStreamFinished: {
+                spawnExitFallback.stop()
+                spawnWatchdog.stop()
+                if (!agentsScope.spawning) return
+                agentsScope.spawning = false
+                agentsScope.pendingSpawnPayload = ""
+                const raw = (this.text || "").trim()
+                let res = null
+                try { res = raw ? JSON.parse(raw) : null } catch (e) {}
+                if (res && res.ok) {
+                    if (spawnComposer) spawnComposer.clearDraftIfMatches(agentsScope.lastSubmittedPrompt)
+                    agentsScope.lastSubmittedPrompt = ""
+                    agentsScope.spawnError = ""
+                    agentsScope.refreshNow()
+                    const proj = res.projectTitle ? (" · " + res.projectTitle) : ""
+                    agentsScope.agentNudge(
+                        "T3 Code" + proj,
+                        agentsScope.lastSpawnSummary || "New agent started",
+                        "Click to jump",
+                        "spawned",
+                        3500,
+                        res.agentId || ""
+                    )
+                } else {
+                    const msg = (res && res.message) ? res.message : "Could not start agent"
+                    agentsScope.spawnError = msg
+                    agentsScope.agentNudge("Swarmbar", "Spawn failed", msg, "critical", 6000, "")
+                }
+            }
+        }
+    }
+
+    Timer {
+        id: spawnExitFallback
+        interval: 150
+        onTriggered: {
+            if (agentsScope.spawning && !spawnProc.running) {
+                agentsScope.finishSpawnFailure("Spawn helper failed to start")
+            }
+        }
+    }
+
+    Timer {
+        id: spawnWatchdog
+        interval: 20000
+        onTriggered: {
+            if (agentsScope.spawning) {
+                spawnProc.running = false
+                agentsScope.finishSpawnFailure("Timed out starting agent")
+            }
+        }
+    }
+
     Timer {
         id: navFocusTimer
         interval: 30
-        onTriggered: rootNav.forceActiveFocus()
+        onTriggered: {
+            if (agentsScope.composeOpen && spawnComposer) {
+                spawnComposer.focusPrompt()
+            } else {
+                rootNav.forceActiveFocus()
+            }
+        }
     }
 
     Timer {
@@ -502,7 +728,9 @@ Scope {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "qs-agents"
         WlrLayershell.exclusionMode: ExclusionMode.Ignore
-        WlrLayershell.keyboardFocus: agentsScope.open ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+        WlrLayershell.keyboardFocus: !agentsScope.open
+            ? WlrKeyboardFocus.None
+            : (agentsScope.composeOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand)
 
         anchors { top: true }
         margins { top: 44 - agentsScope.padTop }
@@ -521,15 +749,21 @@ Scope {
             focus: agentsScope.open
 
             Keys.onPressed: function(ev) {
-                if (ev.key === Qt.Key_Slash || ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_F)) {
+                if (agentsScope.composeOpen) return
+                if (ev.key === Qt.Key_N && agentsScope.spawnAvailable && !agentsScope.searchOpen) {
+                    agentsScope.openSpawn(false)
+                    ev.accepted = true
+                } else if (ev.key === Qt.Key_Slash || ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_F)) {
                     agentsScope.openSearch()
                     ev.accepted = true
                 } else if (ev.key === Qt.Key_T) {
                     if (ev.modifiers & Qt.ShiftModifier) Swarm.cycleTheme()
                     else agentsScope.themePickerOpen = !agentsScope.themePickerOpen
                     ev.accepted = true
-                } else if (agentsScope.themePickerOpen && ev.key >= Qt.Key_1 && ev.key < Qt.Key_1 + Swarm.themes.length) {
-                    Swarm.setTheme(Swarm.themes[ev.key - Qt.Key_1].id)
+                } else if (agentsScope.themePickerOpen && ev.key >= Qt.Key_1 && ev.key <= Qt.Key_9) {
+                    if (ev.key < Qt.Key_1 + Swarm.themes.length) {
+                        Swarm.setTheme(Swarm.themes[ev.key - Qt.Key_1].id)
+                    }
                     ev.accepted = true
                 } else if (ev.key === Qt.Key_Escape) {
                     if (agentsScope.themePickerOpen) {
@@ -551,8 +785,10 @@ Scope {
                 } else if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) {
                     agentsScope.jumpSelected()
                     ev.accepted = true
-                } else if (ev.key === Qt.Key_Tab) {
-                    agentsScope.cycleFilter()
+                } else if (ev.key === Qt.Key_Tab || ev.key === Qt.Key_Backtab) {
+                    if (!agentsScope.searchOpen) {
+                        agentsScope.cycleFilter(ev.key === Qt.Key_Backtab ? -1 : 1)
+                    }
                     ev.accepted = true
                 } else if (ev.key === Qt.Key_C) {
                     agentsScope.ackSelected()
@@ -578,7 +814,7 @@ Scope {
                 id: panelCard
                 x: agentsScope.padX
                 width: agentsScope.panelWidth
-                height: Math.min(620, mainCol.implicitHeight)
+                height: Math.min(620, agentsScope.composeOpen ? spawnComposer.implicitHeight : mainCol.implicitHeight)
                 radius: 12
                 color: Swarm.base
 
@@ -588,8 +824,23 @@ Scope {
                 Behavior on y { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
                 Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
 
+                SpawnComposer {
+                    id: spawnComposer
+                    visible: agentsScope.composeOpen
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    cardRadius: panelCard.radius
+                    meta: agentsScope.spawnMeta
+                    errorText: agentsScope.spawnError
+                    busy: agentsScope.spawning
+                    onSubmitRequested: function(payload) { agentsScope.submitSpawn(payload) }
+                    onCancelRequested: agentsScope.closeSpawn()
+                }
+
                 ColumnLayout {
                     id: mainCol
+                    visible: !agentsScope.composeOpen
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
@@ -705,6 +956,30 @@ Scope {
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: agentsScope.ackAll()
+                                }
+                            }
+
+                            Rectangle {
+                                visible: agentsScope.spawnAvailable
+                                radius: 6
+                                color: newBtnM.containsMouse ? Swarm.raisedHi : Swarm.raised
+                                border.width: 1
+                                border.color: Swarm.line
+                                implicitHeight: 24
+                                implicitWidth: 24
+                                SwarmGlyph {
+                                    anchors.centerIn: parent
+                                    name: "plus"
+                                    size: 12
+                                    stroke: 1.6
+                                    color: newBtnM.containsMouse ? Swarm.text : Swarm.textSub
+                                }
+                                MouseArea {
+                                    id: newBtnM
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: agentsScope.openSpawn(false)
                                 }
                             }
 
@@ -938,16 +1213,17 @@ Scope {
                                             property bool active: hovered || rowWrap.isSelected
                                             property bool isLive: model.status === "working"
                                             property bool isIdleRow: model.status === "idle"
-                                            property bool canAck: model.status === "done"
+                                            property bool isAcked: !!model.acked
+                                            property bool canAck: model.status === "done" || (model.status === "waiting" && !isAcked)
                                             // Solid fill so the status badge ring can match it exactly
                                             property color fill: rowWrap.isUrgent
-                                                ? Swarm.mix(Swarm.base, rowWrap.hue, active ? 0.17 : 0.10)
+                                                ? Swarm.mix(Swarm.base, rowWrap.hue, active ? 0.17 : (isAcked ? 0.05 : 0.10))
                                                 : (active ? Swarm.raised : Swarm.base)
 
                                             color: fill
                                             border.width: 1
                                             border.color: rowWrap.isUrgent
-                                                ? Swarm.alpha(rowWrap.hue, rowWrap.isSelected ? 0.95 : 0.40)
+                                                ? Swarm.alpha(rowWrap.hue, rowWrap.isSelected ? 0.95 : (isAcked ? 0.22 : 0.40))
                                                 : (rowWrap.isSelected ? Swarm.line : rowCard.fill)
 
                                             Behavior on color { ColorAnimation { duration: 80 } }
@@ -957,7 +1233,12 @@ Scope {
                                                 anchors.fill: parent
                                                 hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
-                                                onEntered: agentsScope.selectedIndex = index
+                                                onEntered: {
+                                                    if (Date.now() >= agentsScope.kbNavUntilMs) {
+                                                        agentsScope.selectedIndex = index
+                                                        agentsScope.selectedAgentId = model.agentId
+                                                    }
+                                                }
                                                 onClicked: agentsScope.focusAgent(model.agentId)
                                             }
 
@@ -1002,7 +1283,8 @@ Scope {
                                                             width: 7; height: 7; radius: 4
                                                             color: rowWrap.hue
                                                             SequentialAnimation on opacity {
-                                                                running: agentsScope.open && rowCard.isLive
+                                                                // Skip 165Hz infinite dot pulse on the 2-CU hybrid iGPU (forces continuous layer blur repaints).
+                                                                running: agentsScope.open && rowCard.isLive && Quickshell.env("LIBVA_DRIVER_NAME") !== "radeonsi"
                                                                 loops: Animation.Infinite
                                                                 alwaysRunToEnd: true
                                                                 NumberAnimation { from: 1.0; to: 0.45; duration: 850; easing.type: Easing.InOutSine }
@@ -1284,11 +1566,12 @@ Scope {
                             anchors.fill: parent
                             anchors.leftMargin: 14
                             anchors.rightMargin: 12
-                            spacing: 12
+                            spacing: 10
 
                             Hint { glyph: "return"; verb: "jump" }
-                            Hint { label: "1-9"; verb: "quick jump" }
+                            Hint { label: "1-9"; verb: "pick" }
                             Hint { label: "tab"; verb: agentsScope.activeFilter === "all" ? "filter" : agentsScope.activeFilter === "waiting" ? "needs input" : agentsScope.activeFilter === "working" ? "running" : agentsScope.activeFilter === "done" ? "ready" : "idle" }
+                            Hint { visible: agentsScope.spawnAvailable; label: "N"; verb: "new" }
                             Hint { label: "C"; verb: "clear" }
 
                             Item { Layout.fillWidth: true }

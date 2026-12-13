@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.config/quickshell/agent-radar.py hook userpromptsubmit",
+            "command": "python3 \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/agent-radar.py\" hook userpromptsubmit",
             "timeout": 3
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.config/quickshell/agent-radar.py hook notification",
+            "command": "python3 \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/agent-radar.py\" hook notification",
             "timeout": 3
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.config/quickshell/agent-radar.py hook stop",
+            "command": "python3 \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/agent-radar.py\" hook stop",
             "timeout": 3
           }
         ]

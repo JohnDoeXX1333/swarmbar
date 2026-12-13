@@ -52,7 +52,16 @@ def make_t3_db(path: Path) -> sqlite3.Connection:
         CREATE TABLE orchestration_v2_projection_runtime_requests (
           runtime_request_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL,
-          status TEXT NOT NULL
+          kind TEXT DEFAULT 'command',
+          status TEXT NOT NULL,
+          created_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+          subagent_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          child_thread_id TEXT,
+          status TEXT NOT NULL,
+          completed_at TEXT
         );
         """
     )
@@ -66,6 +75,17 @@ class SwarmbarRegressionTests(unittest.TestCase):
         self.assertTrue(ar.title_matches_window("AICharli Project Architecture and Verification", "aicharli-sandbox / AICharli Project Architecture..."))
         self.assertTrue(ar.title_matches_window("Find Best Qwen Model for Device", "No project / Find Best Qwen Model…"))
         self.assertFalse(ar.title_matches_window("Swarmbar", "No project / Prompting"))
+        # Must NOT false-match against project portion or arbitrary substrings
+        self.assertFalse(ar.title_matches_window("Aicharli", "aicharli-sandbox / Fable 5.2: JC Dual-GPU Report & Sharing", "aicharli-sandbox"))
+        self.assertFalse(ar.title_matches_window("Build", "Project / Rebuild docs", "Project"))
+        self.assertFalse(ar.title_matches_window("Health", "other-proj / Health", "my-proj"))
+
+    def test_has_spinner_omp_and_claude_prefixes(self) -> None:
+        self.assertTrue(ar.has_spinner("π ⣄ 🧅 TOR: Restore"))
+        self.assertTrue(ar.has_spinner("⠐ Claude title"))
+        self.assertTrue(ar.has_spinner("✳ ◐ Running build"))
+        self.assertFalse(ar.has_spinner("✳ idle title"))
+        self.assertFalse(ar.has_spinner("π idle omp"))
 
     def test_dead_hook_pruned_and_no_cross_window_hijack(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -124,6 +144,17 @@ class SwarmbarRegressionTests(unittest.TestCase):
             conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-old','p1','Too Old','antigravity',?,NULL,NULL,'{}')", (iso_ago(7200),))
             conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('ro1','t-old',1,'completed',?,?)", (iso_ago(7500), iso_ago(7200)))
 
+            # 5. Parent waiting on delegated subagent whose latest run finished while waiting on a background task
+            #    (child run status is 'completed', but projection_subagents still has status='running' and completed_at IS NULL)
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-bg-parent','p1','BG Parent','antigravity',?,NULL,NULL,'{}')", (iso_ago(4800),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rbgp1','t-bg-parent',1,'completed',?,?)", (iso_ago(5000), iso_ago(4800)))
+            bg_child_payload = json.dumps({"lineage": {"parentThreadId": "t-bg-parent", "relationshipToParent": "subagent"}})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-bg-child','p1','BG Child','claudeAgent_2',?,NULL,NULL,?)", (iso_ago(900), bg_child_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rbgc1','t-bg-child',1,'completed',?,?)", (iso_ago(1200), iso_ago(900)))
+            conn.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-bg','t-bg-parent','t-bg-child','running',NULL)")
+            # Also add a duplicate running subagent entry for t-parent/t-child to confirm deduplication (count stays 1, not 2)
+            conn.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-dup','t-parent','t-child','running',NULL)")
+
             conn.commit()
             conn.close()
 
@@ -134,6 +165,9 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(by_id["t3:t-orphan"]["status"], "done")
                 self.assertEqual(by_id["t3:t-parent"]["status"], "working")
                 self.assertIn("waiting on 1 subagent", by_id["t3:t-parent"]["detail"])
+                # Background-waiting delegated child must keep parent active in working
+                self.assertEqual(by_id["t3:t-bg-parent"]["status"], "working")
+                self.assertIn("waiting on 1 subagent", by_id["t3:t-bg-parent"]["detail"])
                 # Fresh unacked thread must NOT be shadowed by 5 acked threads
                 self.assertIn("t3:t-fresh", by_id)
                 self.assertEqual(by_id["t3:t-fresh"]["status"], "done")
@@ -171,6 +205,276 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 (rt / "state.json").unlink()
                 s3 = ar.build_snapshot(emit_nudges=True)
                 self.assertEqual(s3["counts"]["done"], 0)
+
+    def test_t3_subagent_pending_request_rollup_and_settled_failed_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "statev2.sqlite"
+            conn = make_t3_db(db)
+            now = time.time()
+
+            # 1. Parent whose delegated child has a pending command approval -> parent MUST be waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-root','p1','Root Thread','antigravity',?,NULL,NULL,'{}')", (iso_ago(600),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rr1','t-root',1,'completed',?,?)", (iso_ago(700), iso_ago(600)))
+            child_payload = json.dumps({"lineage": {"parentThreadId": "t-root", "rootThreadId": "t-root", "relationshipToParent": "subagent"}})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-sub','p1','Sub Thread','claudeAgent_2',?,NULL,NULL,?)", (iso_ago(120), child_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rs1','t-sub',1,'running',?,NULL)", (iso_ago(180),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req1','t-sub','command','pending',?)", (iso_ago(90),))
+
+            # 2. Top-level thread with user_input request -> 'Needs your answer' (not approval)
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-ask','p1','Ask Thread','antigravity',?,NULL,NULL,'{}')", (iso_ago(30),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rask1','t-ask',1,'running',?,NULL)", (iso_ago(60),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req2','t-ask','user_input','pending',?)", (iso_ago(20),))
+
+            # 3. Failed run from 16h ago whose updated_at was bumped 5m ago by visiting -> MUST stay idle, not error
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-old-fail','p1','Old Fail','antigravity',?,NULL,NULL,'{}')", (iso_ago(300),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rof1','t-old-fail',1,'failed',?,?)", (iso_ago(58000), iso_ago(57600)))
+
+            # 4. Recent failed run that was already settled -> MUST stay idle
+            settled_payload = json.dumps({"settledAt": iso_ago(60)})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-settled-fail','p1','Settled Fail','antigravity',?,NULL,NULL,?)", (iso_ago(60), settled_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rsf1','t-settled-fail',1,'failed',?,?)", (iso_ago(600), iso_ago(500)))
+
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(ar, "T3_DB", db):
+                res = ar.collect_t3_agents({"workspace": 2, "address": "0x1"}, now, {}, is_cold_start=False)
+                by_id = {a["id"]: a for a in res}
+
+                self.assertEqual(by_id["t3:t-root"]["status"], "waiting")
+                self.assertEqual(by_id["t3:t-root"]["detail"], "Subagent needs approval")
+                self.assertEqual(by_id["t3:t-ask"]["status"], "waiting")
+                self.assertEqual(by_id["t3:t-ask"]["detail"], "Needs your answer")
+                self.assertEqual(by_id["t3:t-old-fail"]["status"], "idle")
+                self.assertEqual(by_id["t3:t-settled-fail"]["status"], "idle")
+
+    def test_transient_collector_failure_preserves_state_and_error_nudge_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            ps = Path(td) / "ps"
+            now = time.time()
+            working_item = {
+                "id": "t3:err1", "source": "t3", "kind": "t3", "title": "Storefront Sync",
+                "project": "Storefront", "status": "working", "detail": "Storefront",
+                "workspace": 2, "address": "0x1", "threadId": "err1", "updatedAt": now - 30,
+            }
+            error_item = dict(working_item, status="error", detail="Storefront", updatedAt=now)
+
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", rt),
+                mock.patch.object(ar, "STATE_FILE", rt / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", rt / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", ps),
+                mock.patch.object(ar, "ACKED_FILE", ps / "acked.json"),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                # 1. Working baseline
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"terminal": [], "t3": [working_item], "herdr": []}, {"terminal": True, "t3": True, "herdr": True}, "", "")):
+                    ar.build_snapshot(emit_nudges=True)
+
+                # 2. Transition to error -> must emit explicit kind="error"
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"terminal": [], "t3": [error_item], "herdr": []}, {"terminal": True, "t3": True, "herdr": True}, "", "")):
+                    s_err = ar.build_snapshot(emit_nudges=True)
+                    self.assertEqual(s_err["counts"]["error"], 1)
+                    self.assertEqual(len(s_err["nudges"]), 1)
+                    self.assertEqual(s_err["nudges"][0]["kind"], "error")
+
+                # 3. Transient T3 DB failure (t3 ok=False) -> must retain error row, NOT wipe to 0
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"terminal": [], "t3": [], "herdr": []}, {"terminal": True, "t3": False, "herdr": True}, "", "")):
+                    s_fail = ar.build_snapshot(emit_nudges=True)
+                    self.assertEqual(s_fail["counts"]["error"], 1)
+
+    def test_cmd_focus_failure_does_not_ack_and_fixture_ack_is_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            ps = Path(td) / "ps"
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", rt),
+                mock.patch.object(ar, "STATE_FILE", rt / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", rt / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", ps),
+                mock.patch.object(ar, "ACKED_FILE", ps / "acked.json"),
+                mock.patch.object(ar, "signal_waybar"),
+                mock.patch.object(ar, "_collect_all_raw", return_value=({"terminal": [], "t3": [], "herdr": []}, {"terminal": True, "t3": True, "herdr": True}, "", "")),
+            ):
+                # Focus missing agent -> SystemExit(1) and acked.json NOT written
+                with self.assertRaises(SystemExit) as cm:
+                    ar.cmd_focus("t3:missing")
+                self.assertEqual(cm.exception.code, 1)
+                self.assertFalse((ps / "acked.json").exists())
+
+                # Fixture mode ack-all -> must NOT touch real acked.json
+                with mock.patch.dict(ar.os.environ, {"SWARMBAR_FIXTURE": "/nonexistent/fixture.json"}):
+                    ar.cmd_ack_all()
+                self.assertFalse((ps / "acked.json").exists())
+
+    def test_spawn_meta_ranking_filtering_and_spawn_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "statev2.sqlite"
+            settings_p = root / "settings.json"
+            manifest_p = root / "model-manifest.json"
+            runtime_p = root / "server-runtime.json"
+            spawn_st = root / "spawn.json"
+            fake_cli = root / "t3"
+            fake_cli.write_text("#!/bin/sh\nexit 0\n")
+            fake_cli.chmod(0o755)
+
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                  project_id TEXT PRIMARY KEY,
+                  title TEXT NOT NULL,
+                  workspace_root TEXT NOT NULL,
+                  deleted_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                  thread_id TEXT PRIMARY KEY,
+                  project_id TEXT NOT NULL,
+                  title TEXT NOT NULL,
+                  default_provider TEXT NOT NULL,
+                  provider_instance_id TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  archived_at TEXT,
+                  deleted_at TEXT,
+                  payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT INTO projection_projects VALUES ('p-scratch','No project','/tmp/.t3/scratch',NULL)")
+            conn.execute("INSERT INTO projection_projects VALUES ('p-old','alpha','/tmp/alpha',NULL)")
+            conn.execute("INSERT INTO projection_projects VALUES ('p-new','beta','/tmp/beta',NULL)")
+            # Root thread in beta created recently, older root thread in alpha (even though alpha has newer updated_at!)
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('t1','p-old','Old','claudeAgent','claudeAgent',?,?,NULL,NULL,?)",
+                (iso_ago(3600), iso_ago(5), json.dumps({"modelSelection": {"model": "claude-opus-5-5", "options": [{"id": "effort", "value": "high"}]}})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('t2','p-new','New','claudeAgent_2','claudeAgent_2',?,?,NULL,NULL,?)",
+                (iso_ago(60), iso_ago(60), json.dumps({"modelSelection": {"model": "claude-fable-5-2", "options": [{"id": "effort", "value": "xhigh"}]}})),
+            )
+            # Disabled instance thread must be dropped
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('t3','p-new','Dis','grok','grok',?,?,NULL,NULL,?)",
+                (iso_ago(30), iso_ago(30), json.dumps({"modelSelection": {"model": "grok-4.5"}})),
+            )
+            conn.commit()
+            conn.close()
+
+            settings_p.write_text(json.dumps({
+                "providerInstances": {
+                    "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+                    "claudeAgent_2": {"driver": "claudeAgent", "enabled": True, "displayName": "Claude 2"},
+                    "codex": {"driver": "codex"},
+                    "grok": {"driver": "grok", "enabled": False},
+                },
+                "favorites": [
+                    {"provider": "codex", "model": "gpt-6.2-sol"},
+                    {"provider": "claudeAgent", "model": "claude-opus-4-5"},
+                ],
+                "providerModelPreferences": {
+                    "claudeAgent": {"hiddenModels": ["claude-opus-4-5"]}
+                },
+            }))
+            manifest_p.write_text(json.dumps({
+                "manifest": {
+                    "providers": {
+                        "claudeAgent": {
+                            "profiles": {
+                                "fable-5-2": {
+                                    "capabilities": {
+                                        "optionDescriptors": [{
+                                            "id": "effort",
+                                            "options": [{"id": "low"}, {"id": "medium", "isDefault": True}, {"id": "high"}, {"id": "xhigh"}],
+                                            "promptInjectedValues": [],
+                                        }]
+                                    }
+                                }
+                            },
+                            "models": [
+                                {"slug": "claude-fable-5-2", "name": "Claude Fable 5.2", "profile": "fable-5-2"},
+                                {"slug": "claude-opus-5-5", "name": "Claude Opus 5.5", "profile": "fable-5-2"},
+                            ],
+                        }
+                    }
+                }
+            }))
+            runtime_p.write_text(json.dumps({"pid": ar.os.getpid()}))
+
+            with (
+                mock.patch.object(ar, "T3_DB", db),
+                mock.patch.object(ar, "T3_SETTINGS_FILE", settings_p),
+                mock.patch.object(ar, "T3_MANIFEST_FILE", manifest_p),
+                mock.patch.object(ar, "T3_RUNTIME_FILE", runtime_p),
+                mock.patch.object(ar, "SPAWN_STATE_FILE", spawn_st),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.dict(ar.os.environ, {"SWARMBAR_T3_CLI": str(fake_cli)}),
+            ):
+                meta = ar.build_spawn_meta()
+                self.assertTrue(meta["available"])
+                self.assertTrue(meta["serverUp"])
+                # Ranked by created_at (beta before alpha), first-run default is Scratch
+                self.assertEqual(meta["projects"][0]["id"], "p-new")
+                self.assertEqual(meta["defaults"]["projectId"], "p-scratch")
+                mkeys = [m["key"] for m in meta["models"]]
+                # Most recent created_at first, codex (missing enabled key) included, disabled grok & hidden opus-4-5 excluded
+                self.assertEqual(mkeys, ["claudeAgent_2/claude-fable-5-2", "claudeAgent/claude-opus-5-5", "codex/gpt-6.2-sol"])
+                self.assertTrue(meta["models"][0]["ambiguous"])
+                self.assertEqual(meta["models"][0]["label"], "Fable 5.2")
+                self.assertEqual(meta["models"][0]["instance"], "Claude 2")
+                self.assertEqual(meta["models"][0]["effort"]["value"], "xhigh")
+
+                # Flag injection and path-like project ids must be rejected with bad_request (exit 1)
+                for bad_pid in ("--wait", "../..", "/etc", "."):
+                    with self.assertRaises(SystemExit) as cm:
+                        ar.cmd_spawn(json.dumps({
+                            "projectId": bad_pid, "provider": "claudeAgent", "model": "claude-fable-5-2", "prompt": "hi"
+                        }))
+                    self.assertEqual(cm.exception.code, 1)
+
+                # Malformed settings.json (list/int types) must not crash build_spawn_meta
+                settings_p.write_text(json.dumps({"providerInstances": {}, "favorites": 123, "providerModelPreferences": {"claudeAgent": {"hiddenModels": 99}}}))
+                meta_bad = ar.build_spawn_meta()
+                self.assertTrue(meta_bad["available"])
+                self.assertEqual(meta_bad["models"], [])
+                settings_p.write_text(json.dumps([1, 2, 3]))
+                meta_list = ar.build_spawn_meta()
+                self.assertTrue(meta_list["available"])
+
+                # Mock successful CLI launch via stdin (including 200 KB prompt) -> persists spawn.json & returns threadId
+                big_prompt = "Fix the bug\n" + ("x" * 200_000)
+                fake_proc = mock.Mock(returncode=0, stdout=json.dumps({"threadId": "11111111-2222-3333-4444-555555555555"}), stderr="")
+                fake_stdin = mock.Mock()
+                fake_stdin.isatty.return_value = False
+                fake_stdin.readline.return_value = json.dumps({
+                    "projectId": "p-new",
+                    "projectTitle": "beta",
+                    "provider": "claudeAgent_2",
+                    "model": "claude-fable-5-2",
+                    "options": {"effort": "high"},
+                    "prompt": big_prompt,
+                }) + "\n"
+                with (
+                    mock.patch.object(ar.sys, "stdin", fake_stdin),
+                    mock.patch.object(ar.subprocess, "run", return_value=fake_proc) as mrun,
+                    mock.patch.object(ar, "signal_waybar"),
+                    self.assertRaises(SystemExit) as cm_ok,
+                ):
+                    ar.cmd_spawn("")
+                self.assertEqual(cm_ok.exception.code, 0)
+                self.assertTrue(spawn_st.exists())
+                saved = json.loads(spawn_st.read_text())
+                self.assertEqual(saved["projectId"], "p-new")
+                self.assertEqual(saved["modelKey"], "claudeAgent_2/claude-fable-5-2")
+                self.assertEqual(saved["perModel"]["claudeAgent_2/claude-fable-5-2"]["effort"], "high")
+                called_argv = mrun.call_args[0][0]
+                self.assertIn("--generate-title", called_argv)
+                self.assertIn("--option", called_argv)
+                self.assertIn("effort=high", called_argv)
+                self.assertEqual(called_argv[-2:], ["p-new", "-"])
+                self.assertEqual(mrun.call_args[1]["input"], big_prompt)
 
 
 if __name__ == "__main__":

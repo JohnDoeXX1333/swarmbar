@@ -6,6 +6,7 @@ ShellRoot {
 
     NotificationsOverlay {
         id: notifs
+        onTerminalAgentHint: agents.refreshNow()
     }
 
     AgentsOverlay {
@@ -24,6 +25,7 @@ ShellRoot {
         function ackAll(): void { agents.ackAll() }
         function setTheme(name: string): void { Swarm.setTheme(name) }
         function cycleTheme(): void { Swarm.cycleTheme() }
+        function spawn(): void { agents.openSpawn(true) }
     }
 
     IpcHandler {

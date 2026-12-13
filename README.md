@@ -80,9 +80,10 @@ chmod +x install.sh
 Then wire up the three config snippets:
 
 1. **Waybar**: add [`waybar/module.jsonc`](waybar/module.jsonc) to `~/.config/waybar/config` (`modules-center` or `group/center`) and [`waybar/style.css`](waybar/style.css) to `~/.config/waybar/style.css`.
-2. **Hyprland**: add one line from [`hypr/bind.conf`](hypr/bind.conf) (or [`hypr/bind.lua`](hypr/bind.lua)):
+2. **Hyprland**: add the binds from [`hypr/bind.conf`](hypr/bind.conf) (or [`hypr/bind.lua`](hypr/bind.lua)):
    ```ini
    bind = SUPER, B, exec, qs ipc call agents toggle
+   bind = SUPER SHIFT, B, exec, qs ipc call agents spawn
    ```
 3. **Claude Code hooks (optional, recommended)**: merge [`claude/hooks.json`](claude/hooks.json) into `~/.claude/settings.json` for instant `working` / `waiting` / `done` updates.
 
@@ -108,11 +109,13 @@ Reload Quickshell, Waybar (`pkill -SIGUSR2 waybar`), and Hyprland (`hyprctl relo
 | Key | Action |
 |---|---|
 | `Super + B` | Toggle Swarmbar drawer |
+| `Super + Shift + B` | Open inline T3 Code spawn composer directly (`qs ipc call agents spawn`) |
+| `N` | Open inline T3 Code spawn composer from the drawer (`Ctrl+P` project, `Ctrl+M` model, `Ctrl+E` effort, `Enter` spawn) |
 | `/` or `Ctrl + F` | Search across all active & idle sessions (title, project, tool, `ws N`) |
 | `1`-`9` | Instant jump to slot 1 to 9 |
 | `↑` / `↓` or `j` / `k` | Move selection |
 | `Enter` | Jump to selected agent |
-| `Tab` | Cycle filter (`All` → `Needs you` → `Running` → `Ready` → `Idle`) |
+| `Tab` / `Shift + Tab` | Cycle filter (`All` → `Needs you` → `Running` → `Ready` → `Idle`) |
 | `T` | Open the theme picker, then `1` to `3` to pick |
 | `Shift + T` | Cycle themes |
 | `c` | Acknowledge / clear selected waiting or finished row |

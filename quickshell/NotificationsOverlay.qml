@@ -13,6 +13,7 @@ Scope {
     property bool soundEnabled: true
 
     signal hudTriggered(string summary, int value, string iconPath)
+    signal terminalAgentHint()
 
     ListModel {
         id: activeModel
@@ -20,6 +21,11 @@ Scope {
 
     property var liveObjects: ({})
     property var queuedEntries: ([])
+    property var recentAgentToasts: ([])
+    property int localSeq: 0
+    property var jumpQueue: ([])
+    property var currentJump: null
+    readonly property string helperPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/quickshell/agent-radar.py"
 
     Process { id: pauseSyncProc }
 
@@ -81,13 +87,33 @@ Scope {
     }
 
     Process { id: chimeProc }
-    Process { id: jumpProc }
+    Process {
+        id: jumpProc
+        onExited: function(exitCode) {
+            const done = notifScope.currentJump
+            notifScope.currentJump = null
+            if (done && done.sticky && exitCode === 0 && done.nid !== 0) {
+                notifScope.requestDismiss(done.nid)
+            }
+            notifScope.drainJumpQueue()
+        }
+    }
 
-    function jumpToAgent(agentId) {
-        if (!agentId || agentId.length === 0) return
-        jumpProc.command = ["python3", Quickshell.env("HOME") + "/.config/quickshell/agent-radar.py", "focus", agentId]
-        jumpProc.running = false
+    function drainJumpQueue() {
+        if (jumpProc.running || jumpQueue.length === 0) return
+        const next = jumpQueue[0]
+        jumpQueue = jumpQueue.slice(1)
+        currentJump = next
+        jumpProc.command = ["python3", helperPath, "focus", next.agentId]
         jumpProc.running = true
+    }
+
+    function jumpToAgent(agentId, nid, sticky) {
+        if (!agentId || agentId.length === 0) return
+        const q = jumpQueue.slice()
+        q.push({ agentId: agentId, nid: nid || 0, sticky: !!sticky })
+        jumpQueue = q
+        drainJumpQueue()
     }
 
     // Derive the visual tone and the readable parts of a card.
@@ -117,7 +143,11 @@ Scope {
             }
             detail = bodyParts.join(" · ")
             const waitingBody = detail.indexOf("Waiting") === 0 || detail === "Needs input"
-            if (kind === "critical") {
+            if (kind === "spawned") {
+                tone = "spawned"
+            } else if (kind === "error") {
+                tone = "error"
+            } else if (kind === "critical") {
                 tone = /fail|error|crash|exited/i.test(detail) ? "error" : "attention"
             } else if (kind === "recall") {
                 tone = waitingBody ? "attention" : "ready"
@@ -126,8 +156,14 @@ Scope {
             }
             if (tone === "attention" && waitingBody) detail = "Waiting for your reply"
             if (tone === "ready") detail = ""
-            const since = (kind === "recall" && appParts.length > 1) ? appParts[1] : ""
-            context = toolName + (ws.length > 0 ? (" · " + ws) : "") + (since.length > 0 ? (" · " + since) : "")
+            if (tone === "spawned") {
+                const proj = appParts.length > 1 ? appParts.slice(1).join(" · ") : ""
+                detail = ""
+                context = toolName + (proj.length > 0 ? (" · " + proj) : "")
+            } else {
+                const since = (kind === "recall" && appParts.length > 1) ? appParts[1] : ""
+                context = toolName + (ws.length > 0 ? (" · " + ws) : "") + (since.length > 0 ? (" · " + since) : "")
+            }
             sticky = (tone === "attention" || tone === "error")
         } else if (kind === "ai") {
             const al = (app + " " + (entry.summary || "")).toLowerCase()
@@ -149,6 +185,7 @@ Scope {
         if (tone === "attention") return Swarm.attention
         if (tone === "error" || tone === "critical") return Swarm.error
         if (tone === "ready") return Swarm.ready
+        if (tone === "spawned") return Swarm.running
         if (tone === "low") return Swarm.idle
         return Swarm.textSub
     }
@@ -157,6 +194,7 @@ Scope {
         if (tone === "attention") return "Needs input"
         if (tone === "error") return "Failed"
         if (tone === "ready") return "Ready"
+        if (tone === "spawned") return "Spawned"
         if (tone === "critical") return "Urgent"
         return ""
     }
@@ -168,6 +206,179 @@ Scope {
             const row = activeModel.get(i)
             if (row.agentId === agentId && row.sticky) activeModel.setProperty(i, "dismissing", true)
         }
+        if (queuedEntries.length > 0) {
+            const kept = []
+            for (let j = 0; j < queuedEntries.length; j++) {
+                if (queuedEntries[j].agentId !== agentId) kept.push(queuedEntries[j])
+            }
+            if (kept.length !== queuedEntries.length) queuedEntries = kept
+        }
+    }
+
+    function queueEntry(entry) {
+        const q = queuedEntries.slice()
+        if (entry.agentId && entry.agentId.length > 0) {
+            for (let i = 0; i < q.length; i++) {
+                if (q[i].agentId === entry.agentId) {
+                    q[i] = entry
+                    queuedEntries = q
+                    return
+                }
+            }
+        }
+        q.push(entry)
+        while (q.length > 10) {
+            let dropIdx = 0
+            for (let i = 0; i < q.length; i++) {
+                if (!q[i].sticky) { dropIdx = i; break }
+            }
+            const dropped = q.splice(dropIdx, 1)[0]
+            if (dropped && dropped.nid > 0) {
+                const obj = liveObjects[dropped.nid]
+                if (obj) {
+                    delete liveObjects[dropped.nid]
+                    try { obj.dismiss() } catch (e) {}
+                }
+            }
+        }
+        queuedEntries = q
+    }
+
+    function normalizeMatchText(s) {
+        return (s || "")
+            .toLowerCase()
+            .replace(/[\u2018\u2019]/g, "'")
+            .replace(/[\u201c\u201d]/g, "\"")
+            .replace(/\s+/g, " ")
+            .trim()
+    }
+
+    function isTerminalOsApp(appName, summary) {
+        const a = normalizeMatchText(appName)
+        const s = normalizeMatchText(summary)
+        const terms = ["ghostty", "kitty", "alacritty", "wezterm", "foot", "konsole", "herdr"]
+        for (let i = 0; i < terms.length; i++) {
+            const t = terms[i]
+            if (a === t || s === t || a.indexOf(t + " ") === 0) return true
+        }
+        return false
+    }
+
+    function isDirectAgentOsApp(appName) {
+        const a = normalizeMatchText(appName)
+        if (!a) return false
+        const apps = ["t3 code", "t3code", "claude", "claude code", "codex", "opencode", "omp"]
+        for (let i = 0; i < apps.length; i++) {
+            if (a === apps[i]) return true
+        }
+        return false
+    }
+
+    function isTerminalOrAgentOsApp(appName, summary, body) {
+        if (isDirectAgentOsApp(appName)) return true
+        if (isTerminalOsApp(appName, summary)) return true
+        return false
+    }
+
+    // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
+    // Uses strict app-name and agent-prefix checks so unrelated notifications (e.g. "Download completed",
+    // "Build complete", "docker-compose") are never accidentally suppressed.
+    function isSwarmbarOwnedOsNotif(appName, summary, body) {
+        if (isDirectAgentOsApp(appName)) return true
+        if (!isTerminalOsApp(appName, summary)) return false
+        const rawBody = (body || "").trim()
+        const b = normalizeMatchText(rawBody)
+        // Explicit CLI agent OSC notification prefixes (e.g. "📦 OMP: ...: Complete", "pi: task finished", "Claude Code: ...")
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|claude\s+code|claude|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b)) {
+            return true
+        }
+        // Terminal OSC notifications mentioning a tracked agent finishing or waiting
+        if (/\b(?:omp|claude\s+code|codex|opencode|herdr)\b/.test(b) && /(complete|done|finished|waiting|input|approval|permission|turn|ready|failed|error)/.test(b)) {
+            return true
+        }
+        // Spinner/badge prefixed completion or waiting alert from a terminal agent
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)/.test(rawBody) && /(complete|done|finished|waiting|input|approval|error|failed)/.test(b)) {
+            return true
+        }
+        return matchesActiveOrRecentAgentToast(summary, body)
+    }
+
+    function osMatchesAgentSummary(osSummary, osBody, agentSummary) {
+        const needle = normalizeMatchText(agentSummary)
+        if (needle.length < 6) return false
+        const hay = normalizeMatchText((osSummary || "") + " " + (osBody || ""))
+        if (hay.indexOf(needle) !== -1) return true
+        // Handle 60-char truncation on Swarmbar summaries vs full OS bodies
+        if (needle.length >= 24 && hay.indexOf(needle.slice(0, 24)) !== -1) return true
+        return false
+    }
+
+    function pruneRecentAgentToasts(nowMs) {
+        const kept = []
+        for (let i = 0; i < recentAgentToasts.length; i++) {
+            if (nowMs - recentAgentToasts[i].ts < 25000) kept.push(recentAgentToasts[i])
+        }
+        recentAgentToasts = kept
+    }
+
+    function recordAgentToast(summary, agentId) {
+        const norm = normalizeMatchText(summary)
+        if (norm.length < 6) return
+        const nowMs = Date.now()
+        pruneRecentAgentToasts(nowMs)
+        const next = recentAgentToasts.slice()
+        next.push({ summary: summary || "", norm: norm, agentId: agentId || "", ts: nowMs })
+        if (next.length > 24) next.shift()
+        recentAgentToasts = next
+    }
+
+    function matchesActiveOrRecentAgentToast(osSummary, osBody) {
+        for (let i = 0; i < activeModel.count; i++) {
+            const row = activeModel.get(i)
+            if (row.agentId && row.agentId.length > 0 && !row.dismissing) {
+                if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
+            }
+        }
+        const nowMs = Date.now()
+        pruneRecentAgentToasts(nowMs)
+        for (let j = 0; j < recentAgentToasts.length; j++) {
+            if (osMatchesAgentSummary(osSummary, osBody, recentAgentToasts[j].summary)) return true
+        }
+        return false
+    }
+
+    function retireMatchingOsDuplicates(agentSummary) {
+        let replaced = false
+        for (let i = activeModel.count - 1; i >= 0; i--) {
+            const row = activeModel.get(i)
+            if (row.agentId && row.agentId.length > 0) continue
+            if (!isTerminalOrAgentOsApp(row.appName, row.summary, row.body)) continue
+            if (osMatchesAgentSummary(row.summary, row.body, agentSummary)) {
+                removeById(row.nid, true)
+                replaced = true
+            }
+        }
+        if (queuedEntries.length > 0) {
+            const kept = []
+            for (let j = 0; j < queuedEntries.length; j++) {
+                const q = queuedEntries[j]
+                const isDup = (!q.agentId || q.agentId.length === 0)
+                    && isTerminalOrAgentOsApp(q.appName, q.summary, q.body)
+                    && osMatchesAgentSummary(q.summary, q.body, agentSummary)
+                if (isDup) {
+                    if (q.nid > 0 && liveObjects[q.nid]) {
+                        const obj = liveObjects[q.nid]
+                        delete liveObjects[q.nid]
+                        try { obj.dismiss() } catch (e) {}
+                    }
+                    replaced = true
+                } else {
+                    kept.push(q)
+                }
+            }
+            if (kept.length !== queuedEntries.length) queuedEntries = kept
+        }
+        return replaced
     }
 
     function pushLocal(appName, summary, body, kind, timeoutMs, agentId) {
@@ -175,10 +386,9 @@ Scope {
             resolveAgent(agentId)
             return
         }
-        if (paused) return
-        const id = -Math.floor(Date.now() % 10000000)
-        const changed = insertOrUpdateCard(decorate({
-            nid: id,
+        localSeq += 1
+        const entry = decorate({
+            nid: -localSeq,
             appName: appName || "",
             summary: summary || "",
             body: body || "",
@@ -189,15 +399,27 @@ Scope {
             hasActions: false,
             agentId: agentId || "",
             timestamp: Qt.formatTime(new Date(), "HH:mm")
-        }))
-        if (changed) playChime(kind || "normal")
+        })
+        let replacedOs = false
+        if (entry.agentId && entry.agentId.length > 0) {
+            recordAgentToast(entry.summary, entry.agentId)
+            replacedOs = retireMatchingOsDuplicates(entry.summary)
+        }
+        if (paused) {
+            if (entry.sticky && entry.agentId) queueEntry(entry)
+            return
+        }
+        const changed = insertOrUpdateCard(entry)
+        if (changed && !replacedOs) playChime(kind || "normal")
     }
 
     // Returns false when the entry only refreshed an identical card (no new chime)
     function insertOrUpdateCard(entry) {
         if (entry.nid > 0) {
             for (let i = 0; i < activeModel.count; i++) {
-                if (activeModel.get(i).nid === entry.nid) {
+                const cur = activeModel.get(i)
+                if (cur.nid === entry.nid) {
+                    entry.rev = (cur.rev || 0) + 1
                     activeModel.set(i, entry)
                     return true
                 }
@@ -224,7 +446,7 @@ Scope {
                 if (!activeModel.get(i).sticky) { victim = i; break }
             }
             if (victim < 0) victim = activeModel.count - 1
-            removeById(activeModel.get(victim).nid, false)
+            removeById(activeModel.get(victim).nid, true)
         }
         activeModel.insert(0, entry)
         return true
@@ -266,8 +488,33 @@ Scope {
         paused = next
         syncPauseFile(paused)
         if (paused) {
+            // Preserve active sticky agent alerts across DND so they return when unpaused
+            for (let i = activeModel.count - 1; i >= 0; i--) {
+                const cur = activeModel.get(i)
+                if (cur.sticky && cur.agentId && !cur.dismissing) {
+                    queueEntry({
+                        nid: cur.nid,
+                        appName: cur.appName,
+                        summary: cur.summary,
+                        body: cur.body,
+                        kind: cur.kind,
+                        iconSource: cur.iconSource,
+                        timeoutMs: cur.timeoutMs,
+                        dismissing: false,
+                        hasActions: false,
+                        agentId: cur.agentId,
+                        timestamp: cur.timestamp,
+                        tone: cur.tone,
+                        tool: cur.tool,
+                        context: cur.context,
+                        detail: cur.detail,
+                        sticky: true,
+                        rev: 0
+                    })
+                }
+            }
             while (activeModel.count > 0) {
-                removeById(activeModel.get(0).nid, false)
+                removeById(activeModel.get(0).nid, true)
             }
         } else if (queuedEntries.length > 0) {
             const pending = queuedEntries.slice()
@@ -316,6 +563,19 @@ Scope {
 
             let summaryText = priv ? (n.appName || "Notification") : (n.summary || n.appName || "Notification")
             let bodyText = priv ? priv.body : (n.body || "")
+
+            // Suppress raw OS notifications from agents Swarmbar tracks (e.g. Ghostty OMP/Claude/Codex OSC
+            // pings or T3 Code desktop alerts) so only Swarmbar's click-to-jump notification appears.
+            if (!priv && notifScope.isSwarmbarOwnedOsNotif(n.appName, summaryText, bodyText)) {
+                delete notifScope.liveObjects[n.id]
+                try { n.dismiss() } catch (e) {}
+                notifScope.terminalAgentHint()
+                return
+            }
+            if (!priv && notifScope.isTerminalOrAgentOsApp(n.appName, summaryText, bodyText)) {
+                notifScope.terminalAgentHint()
+            }
+
             let iconSrc = ""
             if (!priv) {
                 if (n.image && n.image.length > 0) {
@@ -365,10 +625,7 @@ Scope {
             // Queue while paused (e.g., privacy safe mode) instead of dropping
             if (notifScope.paused) {
                 if (!isShot) {
-                    const q = notifScope.queuedEntries.slice()
-                    q.push(entry)
-                    while (q.length > 10) q.shift()
-                    notifScope.queuedEntries = q
+                    notifScope.queueEntry(entry)
                 }
                 return
             }
@@ -586,7 +843,8 @@ Scope {
                                         width: 7; height: 7; radius: 4
                                         color: cardWrap.hue
                                         SequentialAnimation on opacity {
-                                            running: cardWrap.sticky && cardWrap.entered
+                                            // Skip 165Hz infinite dot pulse on the 2-CU hybrid iGPU (forces continuous layer blur repaints).
+                                            running: cardWrap.sticky && cardWrap.entered && Quickshell.env("LIBVA_DRIVER_NAME") !== "radeonsi"
                                             loops: Animation.Infinite
                                             NumberAnimation { from: 1.0; to: 0.35; duration: 700; easing.type: Easing.InOutSine }
                                             NumberAnimation { from: 0.35; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
@@ -814,9 +1072,11 @@ Scope {
                                     notifScope.dismissAll()
                                 } else {
                                     if (cardWrap.isAgent) {
-                                        notifScope.jumpToAgent(cardWrap.cardAgentId)
+                                        notifScope.jumpToAgent(cardWrap.cardAgentId, cardWrap.cardNid, cardWrap.sticky)
+                                        if (!cardWrap.sticky) notifScope.requestDismiss(cardWrap.cardNid)
+                                    } else {
+                                        notifScope.requestDismiss(cardWrap.cardNid)
                                     }
-                                    notifScope.requestDismiss(cardWrap.cardNid)
                                 }
                             }
                         }
