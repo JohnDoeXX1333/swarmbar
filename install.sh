@@ -38,6 +38,7 @@ else
   grep -q "SwarmGlyph " "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"
   grep -q "SpawnComposer " "$QS_DIR/qmldir" || echo "SpawnComposer 1.0 SpawnComposer.qml" >> "$QS_DIR/qmldir"
   grep -q "AgentsOverlay " "$QS_DIR/qmldir" || echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
+  grep -q "NotificationsOverlay " "$QS_DIR/qmldir" || echo "NotificationsOverlay 1.0 NotificationsOverlay.qml" >> "$QS_DIR/qmldir"
 fi
 
 echo ""

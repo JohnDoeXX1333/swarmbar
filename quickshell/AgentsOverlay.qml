@@ -459,12 +459,16 @@ Scope {
             const nowAttention = {}
             const nowTracked = {}
             const nowT3Titles = []
+            const nowTermSessions = []
             const arr = d.agents || []
             for (let i = 0; i < arr.length; i++) {
                 const a = arr[i]
                 if (a.kind) nowTracked[String(a.kind).toLowerCase()] = true
                 if (a.source) nowTracked[String(a.source).toLowerCase()] = true
                 if (a.source === "t3" && a.title) nowT3Titles.push(String(a.title))
+                if ((a.source === "terminal" || a.source === "herdr") && a.title) {
+                    nowTermSessions.push({ kind: String(a.kind || "").toLowerCase(), title: String(a.title) })
+                }
                 if ((a.status === "waiting" || a.status === "error") && !a.acked) nowAttention[a.id || ""] = true
                 const item = {
                     agentId: a.id || "",
@@ -489,6 +493,7 @@ Scope {
             allIdleItems = idleArr
             Swarm.trackedKinds = nowTracked
             Swarm.trackedT3Titles = nowT3Titles
+            Swarm.trackedTerminalSessions = nowTermSessions
             rebuildVisible()
 
             // An agent that stopped being blocked retires its sticky toast

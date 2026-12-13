@@ -1229,8 +1229,8 @@ class SwarmbarRegressionTests(unittest.TestCase):
                     after_info = fire_hook("notification", {"session_id": "bg1", "notification_type": ntype, "message": "info"})
                     self.assertEqual(after_info["status"], "done")
 
-                # 3. Subagent PostToolUse matching exact waiting_tool DOES clear waiting -> working
-                fire_hook("notification", {"session_id": "bg2", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+                # 3. Subagent PostToolUse matching exact waiting_tool and waiting_agent_id clears waiting -> working
+                fire_hook("notification", {"session_id": "bg2", "notification_type": "permission_prompt", "agent_id": "sub-2", "message": "Claude needs your permission to use Bash"})
                 cleared = fire_hook("posttooluse", {"session_id": "bg2", "tool_name": "Bash", "agent_id": "sub-2"})
                 self.assertEqual(cleared["status"], "working")
 
@@ -1282,6 +1282,65 @@ class SwarmbarRegressionTests(unittest.TestCase):
             self.assertEqual(by_id["t3:th-coord"]["status"], "working")
             self.assertNotIn("t3:th-side", by_id)
             self.assertNotIn("t3:th-wf", by_id)
+
+    def test_round7_shared_pid_nested_dedup_and_sibling_subagent_posttool(self) -> None:
+        now = time.time()
+        # 1. Shared-PID terminal: nested `claude -p` child hook MUST be skipped, AND an older superseded
+        #    `waiting` hook for the same agent_pid MUST NOT spawn a phantom unbound waiting row.
+        clients = [
+            {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 2}, "title": "✳ Alpha", "pid": 800},
+            {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "✳ Beta", "pid": 800},
+        ]
+        children = {800: [801, 802], 801: [803]}
+        info = {
+            800: ("ghostty", "ghostty", "/tmp"),
+            801: ("claude", "/usr/bin/claude", "/home/dev/alpha"),
+            802: ("claude", "/usr/bin/claude", "/home/dev/beta"),
+            803: ("claude", "/usr/bin/claude -p summarize", "/home/dev/alpha"),
+        }
+        hooks = [
+            # Nested claude -p hook (newest!) MUST be filtered out because ancestor 801 is a live claude PID
+            {"kind": "claude", "status": "done", "ts": now - 1, "message": "", "cwd": "/home/dev/alpha", "agent_pid": 803, "ancestors": [803, 801, 800]},
+            # Interactive 801 newest session is done, older session for same PID 801 was waiting (superseded!)
+            {"kind": "claude", "status": "done", "ts": now - 4, "message": "", "cwd": "/home/dev/alpha", "agent_pid": 801, "ancestors": [801, 800]},
+            {"kind": "claude", "status": "waiting", "ts": now - 40, "message": "Old prompt", "cwd": "/home/dev/alpha", "agent_pid": 801, "ancestors": [801, 800]},
+            # Interactive 802 is working
+            {"kind": "claude", "status": "working", "ts": now - 6, "message": "Running Read", "cwd": "/home/dev/beta", "agent_pid": 802, "ancestors": [802, 800]},
+        ]
+        agents, _ = ar.collect_terminal_agents(clients, children, info, hooks, now)
+        by_id = {a["id"]: a for a in agents}
+        self.assertEqual(set(by_id.keys()), {"win:0x1", "win:0x2"})
+        self.assertEqual(by_id["win:0x1"]["status"], "done")
+        self.assertEqual(by_id["win:0x2"]["status"], "working")
+
+        # 2. Sibling subagent PostToolUse MUST NOT clear main agent's or another subagent's pending permission prompt
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "hooks"
+            with (
+                mock.patch.object(ar, "HOOKS_DIR", hdir),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                def fire(ev: str, payload: dict) -> dict | None:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(payload)
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    fp = hdir / f"{payload['session_id']}.json"
+                    return json.loads(fp.read_text()) if fp.exists() else None
+
+                # Main agent waits on Bash -> sub-B finishes Bash -> MUST stay waiting -> main finishes Bash -> working
+                fire("notification", {"session_id": "sib1", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+                after_sub_b = fire("posttooluse", {"session_id": "sib1", "tool_name": "Bash", "agent_id": "sub-B"})
+                self.assertEqual(after_sub_b["status"], "waiting")
+                after_main = fire("posttooluse", {"session_id": "sib1", "tool_name": "Bash"})
+                self.assertEqual(after_main["status"], "working")
+
+                # sub-A waits on Bash -> sub-B and main finishing Bash MUST NOT clear -> sub-A clears
+                fire("notification", {"session_id": "sib2", "notification_type": "permission_prompt", "agent_id": "sub-A", "message": "Claude needs your permission to use Bash"})
+                self.assertEqual(fire("posttooluse", {"session_id": "sib2", "tool_name": "Bash", "agent_id": "sub-B"})["status"], "waiting")
+                self.assertEqual(fire("posttooluse", {"session_id": "sib2", "tool_name": "Bash"})["status"], "waiting")
+                self.assertEqual(fire("posttooluse", {"session_id": "sib2", "tool_name": "Bash", "agent_id": "sub-A"})["status"], "working")
 
 
 if __name__ == "__main__":

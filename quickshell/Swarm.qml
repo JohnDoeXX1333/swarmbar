@@ -17,6 +17,7 @@ Singleton {
     property string themeId: "warm"
     property var trackedKinds: ({})
     property var trackedT3Titles: ([])
+    property var trackedTerminalSessions: ([])
 
     readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/swarmbar"
     readonly property string statePath: stateDir + "/theme"

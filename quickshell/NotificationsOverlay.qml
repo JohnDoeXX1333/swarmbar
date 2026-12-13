@@ -55,14 +55,16 @@ Scope {
         return null
     }
 
-    function isScreenshotNotif(appName, summary, body) {
-        const hay = ((appName || "") + " " + (summary || "") + " " + (body || "")).toLowerCase()
+    function isScreenshotNotif(appName, summary, urgency) {
+        if (urgency === NotificationUrgency.Critical) return false
+        if (privacyRuleFor(appName) !== null) return false
+        const hay = ((appName || "") + " " + (summary || "")).toLowerCase()
         return hay.indexOf("screenshot") !== -1
     }
 
     function detectKind(appName, summary, body, urgency) {
         if (urgency === NotificationUrgency.Critical) return "critical"
-        if (isScreenshotNotif(appName, summary, body)) return "low"
+        if (isScreenshotNotif(appName, summary, urgency)) return "low"
         const hay = ((appName || "") + " " + (summary || "")).toLowerCase()
         if (hay.indexOf("claude") !== -1 || hay.indexOf("codex") !== -1 || hay.indexOf("gemini") !== -1 || hay.indexOf("t3 code") !== -1) {
             return "ai"
@@ -316,13 +318,52 @@ Scope {
         return ""
     }
 
+    function t3BodyMatchesTitle(osBody, title) {
+        const b = normalizeMatchText(osBody)
+        const t = normalizeMatchText(title)
+        if (b.length < 2 || t.length < 2) return false
+        if (b === t) return true
+        // Handle 60-char nudge summary truncation (agent-radar.py slices title[:60])
+        if (t.length >= 58 && b.indexOf(t) === 0) return true
+        return false
+    }
+
     function matchesTrackedT3Title(osSummary, osBody) {
         const titles = (typeof Swarm !== "undefined" && Swarm && Swarm.trackedT3Titles) ? Swarm.trackedT3Titles : []
         const b = normalizeMatchText(osBody)
+        if (b.length < 2) return false
         for (let i = 0; i < titles.length; i++) {
             const normT = normalizeMatchText(titles[i])
             if (normT.length >= 2 && b === normT) return true
-            if (osMatchesAgentSummary(osSummary, osBody, titles[i])) return true
+        }
+        return false
+    }
+
+    function matchesTrackedTerminalSession(kind, osSummary, osBody) {
+        const sessions = (typeof Swarm !== "undefined" && Swarm && Swarm.trackedTerminalSessions) ? Swarm.trackedTerminalSessions : []
+        for (let i = 0; i < sessions.length; i++) {
+            const sess = sessions[i]
+            if (!sess || !sess.title) continue
+            if (kind && sess.kind && sess.kind !== kind) continue
+            if (osMatchesAgentSummary(osSummary, osBody, sess.title)) return true
+        }
+        return false
+    }
+
+    function matchesActiveOrRecentT3Toast(osBody) {
+        for (let i = 0; i < activeModel.count; i++) {
+            const row = activeModel.get(i)
+            if (row.agentId && row.agentId.indexOf("t3:") === 0 && !row.dismissing) {
+                if (t3BodyMatchesTitle(osBody, row.summary)) return true
+            }
+        }
+        const nowMs = Date.now()
+        pruneRecentAgentToasts(nowMs)
+        for (let j = 0; j < recentAgentToasts.length; j++) {
+            const rec = recentAgentToasts[j]
+            if (rec.agentId && rec.agentId.indexOf("t3:") === 0) {
+                if (t3BodyMatchesTitle(osBody, rec.summary)) return true
+            }
         }
         return false
     }
@@ -368,11 +409,10 @@ Scope {
         if (directAgent) {
             if (directKind === "t3") {
                 // Only ever suppress exact lifecycle titles mirrored by Swarmbar (never usage limits,
-                // guest requests, or review guides whose body happens to be a tracked thread title).
+                // guest requests, or remote linked-environment threads whose title contains a local one).
                 if (!isT3MirroredSummary(summary)) return false
-                if (matchesActiveOrRecentAgentToast(summary, body)) return true
-                if (!tracked["t3"]) return false
-                return matchesTrackedT3Title(summary, body)
+                if (tracked["t3"] && matchesTrackedT3Title(summary, body)) return true
+                return matchesActiveOrRecentT3Toast(body)
             }
             // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
             // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.
@@ -392,7 +432,7 @@ Scope {
 
         if (bCompletion) {
             const matchedKind = detectTerminalAgentKind(b, rawBody)
-            if (matchedKind && tracked[matchedKind]) return true
+            if (matchedKind && tracked[matchedKind] && matchesTrackedTerminalSession(matchedKind, summary, body)) return true
         }
         return false
     }
@@ -474,17 +514,21 @@ Scope {
         return false
     }
 
-    function retireMatchingOsDuplicates(agentSummary) {
+    function retireMatchingOsDuplicates(agentSummary, agentId) {
+        const isT3Toast = !!agentId && String(agentId).indexOf("t3:") === 0
         let replaced = false
         for (let i = activeModel.count - 1; i >= 0; i--) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0) continue
             if (!isTerminalOrAgentOsApp(row.appName, row.summary, row.body)) continue
-            if (directAgentKind(row.appName) === "t3" && !isT3MirroredSummary(row.summary)) continue
-            if (osMatchesAgentSummary(row.summary, row.body, agentSummary)) {
-                removeById(row.nid, true)
-                replaced = true
+            const rowIsT3 = directAgentKind(row.appName) === "t3"
+            if (rowIsT3) {
+                if (!isT3Toast || !isT3MirroredSummary(row.summary) || !t3BodyMatchesTitle(row.body, agentSummary)) continue
+            } else if (!osMatchesAgentSummary(row.summary, row.body, agentSummary)) {
+                continue
             }
+            removeById(row.nid, true)
+            replaced = true
         }
         if (queuedEntries.length > 0) {
             const snapshot = queuedEntries.slice()
@@ -492,11 +536,13 @@ Scope {
             const toDismiss = []
             for (let j = 0; j < snapshot.length; j++) {
                 const q = snapshot[j]
-                const isNonMirroredT3 = directAgentKind(q.appName) === "t3" && !isT3MirroredSummary(q.summary)
+                const qIsT3 = directAgentKind(q.appName) === "t3"
+                const matched = qIsT3
+                    ? (isT3Toast && isT3MirroredSummary(q.summary) && t3BodyMatchesTitle(q.body, agentSummary))
+                    : osMatchesAgentSummary(q.summary, q.body, agentSummary)
                 const isDup = (!q.agentId || q.agentId.length === 0)
-                    && !isNonMirroredT3
                     && isTerminalOrAgentOsApp(q.appName, q.summary, q.body)
-                    && osMatchesAgentSummary(q.summary, q.body, agentSummary)
+                    && matched
                 if (isDup) {
                     if (q.nid > 0 && liveObjects[q.nid]) {
                         toDismiss.push(liveObjects[q.nid])
@@ -538,7 +584,7 @@ Scope {
         let replacedOs = false
         if (entry.agentId && entry.agentId.length > 0) {
             recordAgentToast(entry.summary, entry.agentId)
-            replacedOs = retireMatchingOsDuplicates(entry.summary)
+            replacedOs = retireMatchingOsDuplicates(entry.summary, entry.agentId)
         }
         if (paused) {
             if ((entry.sticky && entry.agentId) || entry.kind === "critical" || entry.kind === "error" || entry.kind === "ai") {
@@ -731,7 +777,7 @@ Scope {
 
     function buildOsEntry(n) {
         const priv = privacyRuleFor(n.appName)
-        const isShot = isScreenshotNotif(n.appName, n.summary, n.body)
+        const isShot = isScreenshotNotif(n.appName, n.summary, n.urgency)
         const kind = detectKind(n.appName, n.summary, n.body, n.urgency)
         const summaryText = priv ? (n.appName || "Notification") : (n.summary || n.appName || "Notification")
         const bodyText = priv ? priv.body : (n.body || "")

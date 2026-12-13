@@ -464,28 +464,32 @@ def detect_agent_in_window(
 BRAILLE_SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff]\s+")
 
 
-def _count_desc_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> int:
+def _desc_pids_of_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> set[int]:
     if not kind:
-        return 0
-    cnt = 0
-    for _pid, comm, cmd, _cwd in descendants:
+        return set()
+    out: set[int] = set()
+    for pid, comm, cmd, _cwd in descendants:
         c_low = comm.lower()
         cmd_low = cmd.lower()
         if kind == "claude" and (c_low == "claude" or "/bin/claude" in cmd_low):
-            cnt += 1
+            out.add(pid)
         elif kind == "omp" and (c_low == "omp" or cmd_low == "omp" or cmd_low.startswith("omp ") or "/bin/omp" in cmd_low):
-            cnt += 1
+            out.add(pid)
         elif kind == "codex" and (c_low == "codex" or "/bin/codex" in cmd_low):
-            cnt += 1
+            out.add(pid)
         elif kind == "opencode" and (c_low == "opencode" or "/bin/opencode" in cmd_low):
-            cnt += 1
+            out.add(pid)
         elif kind == "agy" and (c_low in ("agy", "agy2") or "--hostname agy" in cmd_low or "/bin/agy" in cmd_low):
-            cnt += 1
+            out.add(pid)
         elif kind == "pi" and (c_low == "pi" or cmd_low.startswith("pi ")):
-            cnt += 1
+            out.add(pid)
         elif kind == "gemini" and (c_low == "gemini" or "/bin/gemini" in cmd_low):
-            cnt += 1
-    return cnt
+            out.add(pid)
+    return out
+
+
+def _count_desc_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> int:
+    return len(_desc_pids_of_kind(descendants, kind))
 
 
 def _desc_has_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> bool:
@@ -531,6 +535,7 @@ def collect_terminal_agents(
     pending_rows: list[dict[str, Any]] = []
     shared_claimed: dict[tuple[int, str], int] = {}
     shared_fallbacks: list[dict[str, Any]] = []
+    shared_desc_by_pid: dict[int, list[tuple[int, str, str, str]]] = {}
     for c in clients:
         cls = (c.get("class") or "").lower()
         addr = c.get("address") or ""
@@ -560,6 +565,8 @@ def collect_terminal_agents(
             herdr_prio = 1
 
         shared_pid = pid_window_counts.get(win_pid, 0) > 1
+        if shared_pid and win_pid not in shared_desc_by_pid:
+            shared_desc_by_pid[win_pid] = desc
         # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
         # to plain shell windows; let explicit title detections claim live CLIs first, then keep prev_kind
         # fallbacks only when unclaimed live CLIs of that kind remain.
@@ -638,10 +645,13 @@ def collect_terminal_agents(
         else:
             shared_groups.setdefault((row["win_pid"], row["kind"]), []).append(row)
 
+    ordered_hooks = sorted(enumerate(hooks), key=lambda pair: float(pair[1].get("ts", 0)), reverse=True)
     for (win_pid, kind), group_rows in shared_groups.items():
         pid_set = group_rows[0]["pid_set"]
+        kind_desc_pids = _desc_pids_of_kind(shared_desc_by_pid.get(win_pid, []), kind)
         eligible: list[tuple[int, dict[str, Any]]] = []
-        for idx, h in enumerate(hooks):
+        seen_agent_pids: set[int] = set()
+        for idx, h in ordered_hooks:
             if idx in used_hooks:
                 continue
             if h.get("kind") and h["kind"] != kind:
@@ -649,8 +659,21 @@ def collect_terminal_agents(
             if not _hook_belongs_to_terminal(h, win_pid, terminal_pids):
                 continue
             hpids = _hook_pids(h)
-            if hpids and (hpids & pid_set):
-                eligible.append((idx, h))
+            if not (hpids and (hpids & pid_set)):
+                continue
+            # Filter out nested child agent invocations (e.g. `claude -p` spawned inside interactive `claude`)
+            h_apid = int(h.get("agent_pid") or 0)
+            h_anc = {int(x) for x in h.get("ancestors", []) if x}
+            if h_apid:
+                if (h_anc - {h_apid}) & kind_desc_pids:
+                    continue
+                # Keep only the newest hook record per live agent_pid (drop superseded sessions)
+                if h_apid in seen_agent_pids:
+                    continue
+                seen_agent_pids.add(h_apid)
+            elif len(h_anc & kind_desc_pids) > 1:
+                continue
+            eligible.append((idx, h))
 
         # 2a. Match by cwd basename in window title first
         unmatched_rows: list[dict[str, Any]] = []
@@ -2063,7 +2086,8 @@ def cmd_hook(event: str) -> None:
     message = ""
     waiting_tool = ""
     hook_tool = str(payload.get("tool_name") or "").strip()
-    is_subagent_hook = bool(str(payload.get("agent_id") or payload.get("agentId") or "").strip())
+    hook_agent_id = str(payload.get("agent_id") or payload.get("agentId") or "").strip()
+    is_subagent_hook = bool(hook_agent_id)
     if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "working", "start"):
         status = "working"
         message = f"Running {hook_tool}" if hook_tool else "Working"
@@ -2117,6 +2141,7 @@ def cmd_hook(event: str) -> None:
         "status": status,
         "message": message[:120],
         "waiting_tool": waiting_tool[:64],
+        "waiting_agent_id": hook_agent_id[:64] if status == "waiting" else "",
         "cwd": cwd,
         "pid": os.getppid(),
         "agent_pid": agent_pid,
@@ -2136,6 +2161,9 @@ def cmd_hook(event: str) -> None:
                     return
                 if prev_st == "waiting":
                     prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
+                    prev_wagent = str(prev.get("waiting_agent_id") or "").strip()
+                    if hook_agent_id != prev_wagent:
+                        return
                     if is_subagent_hook:
                         # Subagent PostToolUse clears waiting only when it matches the exact awaited tool
                         if not prev_wtool or hook_tool.lower() != prev_wtool:
