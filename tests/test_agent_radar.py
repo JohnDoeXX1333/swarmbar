@@ -1342,6 +1342,128 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(fire("posttooluse", {"session_id": "sib2", "tool_name": "Bash"})["status"], "waiting")
                 self.assertEqual(fire("posttooluse", {"session_id": "sib2", "tool_name": "Bash", "agent_id": "sub-A"})["status"], "working")
 
+    def test_round8_shared_pid_cwd_boundary_oneshot_spinner_codex_compact_and_sidechat(self) -> None:
+        now = time.time()
+        # 1. Short folder names ("api", "go") MUST NOT substring-match unrelated titles ("Rapid", "django")
+        clients_swap = [
+            {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "✳ Fix django model", "pid": 900},
+            {"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 2}, "title": "⠂ Rapid prototyping", "pid": 900},
+        ]
+        children_swap = {900: [901, 902]}
+        info_swap = {
+            900: ("ghostty", "ghostty", "/tmp"),
+            901: ("claude", "/usr/bin/claude", "/home/u/go"),
+            902: ("claude", "/usr/bin/claude", "/home/u/api"),
+        }
+        hooks_swap = [
+            {"kind": "claude", "status": "waiting", "ts": now - 3, "message": "Approve Bash", "cwd": "/home/u/api", "agent_pid": 902, "ancestors": [902, 900]},
+            {"kind": "claude", "status": "working", "ts": now - 4, "message": "Running", "cwd": "/home/u/go", "agent_pid": 901, "ancestors": [901, 900]},
+        ]
+        agents_swap, _ = ar.collect_terminal_agents(clients_swap, children_swap, info_swap, hooks_swap, now)
+        by_swap = {a["id"]: a for a in agents_swap}
+        self.assertEqual(by_swap["win:0xB"]["status"], "working")
+        self.assertNotEqual(by_swap["win:0xA"]["project"], "go")
+        self.assertIn("hook:claude:902", by_swap)
+        self.assertEqual(by_swap["hook:claude:902"]["status"], "waiting")
+
+        # 2. Lone titled Claude window MUST NOT adopt sibling `omp -> claude -p` hook
+        clients_one = [
+            {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "✳ Fix login bug", "pid": 910},
+            {"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 2}, "title": "π beta session", "pid": 910},
+        ]
+        children_one = {910: [911, 912], 912: [913]}
+        info_one = {
+            910: ("ghostty", "ghostty", "/tmp"),
+            911: ("claude", "/usr/bin/claude", "/home/u/alpha"),
+            912: ("omp", "/usr/bin/omp", "/home/u/beta"),
+            913: ("claude", "/usr/bin/claude -p summarize", "/home/u/beta"),
+        }
+        hooks_one = [
+            {"kind": "claude", "status": "done", "ts": now - 2, "message": "", "cwd": "/home/u/beta", "agent_pid": 913, "ancestors": [913, 912, 910]},
+        ]
+        agents_one, _ = ar.collect_terminal_agents(clients_one, children_one, info_one, hooks_one, now)
+        by_one = {a["id"]: a for a in agents_one}
+        self.assertEqual(by_one["win:0xA"]["status"], "idle")
+        self.assertEqual(by_one["win:0xA"]["project"], "")
+
+        # 3. All ambiguous sibling Claude windows actively spinning -> suppress stale unbound waiting hook
+        clients_spin = [
+            {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "⠂ Fix login bug", "pid": 920},
+            {"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 2}, "title": "⠐ Write docs", "pid": 920},
+        ]
+        children_spin = {920: [921, 922]}
+        info_spin = {
+            920: ("ghostty", "ghostty", "/tmp"),
+            921: ("claude", "/usr/bin/claude", "/home/u/proj"),
+            922: ("claude", "/usr/bin/claude", "/home/u/other"),
+        }
+        hooks_spin = [
+            {"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Approve Bash", "cwd": "/home/u/proj", "agent_pid": 921, "ancestors": [921, 920]},
+        ]
+        agents_spin, _ = ar.collect_terminal_agents(clients_spin, children_spin, info_spin, hooks_spin, now)
+        self.assertEqual({a["id"] for a in agents_spin}, {"win:0xA", "win:0xB"})
+        self.assertTrue(all(a["status"] == "working" for a in agents_spin))
+
+        # 4. Shared-PID Codex with plain titles and empty prev_map IS tracked (and stays tracked across polls)
+        clients_cdx = [
+            {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "Ghostty", "pid": 930},
+            {"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 2}, "title": "Ghostty", "pid": 930},
+        ]
+        children_cdx = {930: [931]}
+        info_cdx = {
+            930: ("ghostty", "ghostty", "/tmp"),
+            931: ("codex", "/usr/bin/codex", "/home/u/myrepo"),
+        }
+        agents_cdx, _ = ar.collect_terminal_agents(clients_cdx, children_cdx, info_cdx, [], now, prev_map={})
+        self.assertEqual([(a["id"], a["kind"], a["title"]) for a in agents_cdx], [("proc:codex:931", "codex", "myrepo")])
+        self.assertTrue(agents_cdx[0]["ambiguousAddress"])
+
+        # 5. T3 automatic idle /compact stays idle (never false Done), AND sideChat needsUserAction rolls up to root
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+            conn.execute("ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_messages (
+                  message_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  role TEXT NOT NULL,
+                  payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                  provider_thread_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  status TEXT,
+                  updated_at TEXT,
+                  payload_json TEXT NOT NULL
+                );
+                """
+            )
+            # Old finished thread (2h ago) + recent silent idle /compact run (10s ago) -> MUST stay idle
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-cmp','p1','Old finished thread','antigravity',?,NULL,NULL,'{}',NULL)", (iso_ago(10),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-old','th-cmp',1,'completed',?,?,?)", (iso_ago(7400), iso_ago(7200), "{}"))
+            conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('m-cmp','th-cmp','user',?)", (json.dumps({"text": "/compact", "idleCompaction": "beforeCacheExpires", "createdBy": "agent", "creationSource": "server", "attachments": []}),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-cmp','th-cmp',2,'completed',?,?,?)", (iso_ago(20), iso_ago(10), json.dumps({"userMessageId": "m-cmp"})))
+
+            # Completed root + sideChat with pendingBackgroundTasks needsUserAction=true -> root MUST be waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-root','p1','Root Thread','antigravity',?,NULL,NULL,'{}',NULL)", (iso_ago(30),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-root','th-root',1,'completed',?,?,?)", (iso_ago(50), iso_ago(30), "{}"))
+            sc_payload = json.dumps({"lineage": {"rootThreadId": "th-root", "parentThreadId": "th-root", "sideChat": True}})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-sc','p1','Side Chat','antigravity',?,NULL,NULL,?,'pt-sc')", (iso_ago(10), sc_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-sc','th-sc',1,'completed',?,?,?)", (iso_ago(25), iso_ago(15), "{}"))
+            conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-sc','th-sc','idle',?,?)", (iso_ago(10), json.dumps({"pendingBackgroundTasks": [{"taskId": "bg-sc", "kind": "command", "awaited": True, "needsUserAction": True, "needsUserActionAt": iso_ago(8)}]})))
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(ar, "T3_DB", db):
+                t3_rows = ar.collect_t3_agents({"workspace": 2, "address": "0x2"}, now, {})
+            by_t3 = {a["id"]: a for a in t3_rows}
+            self.assertEqual(by_t3["t3:th-cmp"]["status"], "idle")
+            self.assertEqual(by_t3["t3:th-root"]["status"], "waiting")
+            self.assertNotIn("t3:th-sc", by_t3)
+
 
 if __name__ == "__main__":
     unittest.main()

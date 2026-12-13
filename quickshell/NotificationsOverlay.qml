@@ -58,8 +58,21 @@ Scope {
     function isScreenshotNotif(appName, summary, urgency) {
         if (urgency === NotificationUrgency.Critical) return false
         if (privacyRuleFor(appName) !== null) return false
-        const hay = ((appName || "") + " " + (summary || "")).toLowerCase()
-        return hay.indexOf("screenshot") !== -1
+        const a = (appName || "").trim().toLowerCase()
+        const s = (summary || "").trim().toLowerCase()
+        const shotApps = [
+            "grim", "grimblast", "hyprshot", "satty", "slurp",
+            "flameshot", "spectacle", "gnome-screenshot", "xfce4-screenshooter",
+            "swappy", "ksnip", "scrot", "maim", "wayshot", "watershot"
+        ]
+        for (let i = 0; i < shotApps.length; i++) {
+            if (a === shotApps[i] || a.indexOf(shotApps[i] + " ") === 0) return true
+        }
+        if (a === "screenshot" || a.indexOf("screenshot ") === 0) return true
+        if (a === "" || a === "notify-send") {
+            return /^screenshot(?:\s+(?:saved|copied|captured|taken|ready))?$/.test(s)
+        }
+        return false
     }
 
     function detectKind(appName, summary, body, urgency) {
@@ -415,24 +428,26 @@ Scope {
                 return matchesActiveOrRecentT3Toast(body)
             }
             // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
-            // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.
-            if (isNeedsInput) return matchesActiveWaitingAgentToast(summary, body)
-            if (isError) return matchesActiveErrorAgentToast(summary, body)
-            if (isCompletion) return matchesActiveOrRecentAgentToast(summary, body)
+            // errors and only Claude has optional hooks, so never drop alerts solely on kind presence,
+            // and never match against unrelated T3 Code thread toasts.
+            if (isNeedsInput) return matchesActiveWaitingAgentToast(summary, body, true)
+            if (isError) return matchesActiveErrorAgentToast(summary, body, true)
+            if (isCompletion) return matchesActiveOrRecentAgentToast(summary, body, true)
             return false
         }
 
+        // Terminal OS notifications (Ghostty, Kitty, etc.): require an explicit agent signature in the body
+        // so normal shell command notifications (pytest/rsync) never match unrelated Swarmbar or T3 toasts.
+        const matchedKind = detectTerminalAgentKind(b, rawBody)
         const bNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
         const bCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
         if (bNeedsInput) {
-            return matchesActiveWaitingAgentToast(summary, body)
+            return matchedKind.length > 0 && matchesActiveWaitingAgentToast(summary, body, true)
         }
 
-        if (matchesActiveOrRecentAgentToast(summary, body)) return true
-
-        if (bCompletion) {
-            const matchedKind = detectTerminalAgentKind(b, rawBody)
-            if (matchedKind && tracked[matchedKind] && matchesTrackedTerminalSession(matchedKind, summary, body)) return true
+        if (bCompletion && matchedKind.length > 0) {
+            if (matchesActiveOrRecentAgentToast(summary, body, true)) return true
+            if (tracked[matchedKind] && matchesTrackedTerminalSession(matchedKind, summary, body)) return true
         }
         return false
     }
@@ -460,20 +475,22 @@ Scope {
         return false
     }
 
-    function matchesActiveWaitingAgentToast(osSummary, osBody) {
+    function matchesActiveWaitingAgentToast(osSummary, osBody, excludeT3) {
         for (let i = 0; i < activeModel.count; i++) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0 && row.sticky && row.tone === "attention" && !row.dismissing) {
+                if (excludeT3 && String(row.agentId).indexOf("t3:") === 0) continue
                 if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
             }
         }
         return false
     }
 
-    function matchesActiveErrorAgentToast(osSummary, osBody) {
+    function matchesActiveErrorAgentToast(osSummary, osBody, excludeT3) {
         for (let i = 0; i < activeModel.count; i++) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0 && row.sticky && row.tone === "error" && !row.dismissing) {
+                if (excludeT3 && String(row.agentId).indexOf("t3:") === 0) continue
                 if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
             }
         }
@@ -499,17 +516,37 @@ Scope {
         recentAgentToasts = next
     }
 
-    function matchesActiveOrRecentAgentToast(osSummary, osBody) {
+    function matchesActiveOrRecentAgentToast(osSummary, osBody, excludeT3) {
         for (let i = 0; i < activeModel.count; i++) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0 && !row.dismissing) {
+                if (excludeT3 && String(row.agentId).indexOf("t3:") === 0) continue
                 if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
             }
         }
         const nowMs = Date.now()
         pruneRecentAgentToasts(nowMs)
         for (let j = 0; j < recentAgentToasts.length; j++) {
-            if (osMatchesAgentSummary(osSummary, osBody, recentAgentToasts[j].summary)) return true
+            const rec = recentAgentToasts[j]
+            if (excludeT3 && rec.agentId && String(rec.agentId).indexOf("t3:") === 0) continue
+            if (osMatchesAgentSummary(osSummary, osBody, rec.summary)) return true
+        }
+        return false
+    }
+
+    function osRowMatchesRetireTarget(appName, summary, body, agentSummary, isT3Toast) {
+        const directKind = directAgentKind(appName)
+        if (isT3Toast) {
+            return directKind === "t3" && isT3MirroredSummary(summary) && t3BodyMatchesTitle(body, agentSummary)
+        }
+        if (directKind === "t3") return false
+        if (directKind.length > 0) {
+            return osMatchesAgentSummary(summary, body, agentSummary)
+        }
+        if (isTerminalOsApp(appName, summary)) {
+            const rawBody = (body || "").trim()
+            if (detectTerminalAgentKind(normalizeMatchText(rawBody), rawBody).length === 0) return false
+            return osMatchesAgentSummary(summary, body, agentSummary)
         }
         return false
     }
@@ -520,13 +557,7 @@ Scope {
         for (let i = activeModel.count - 1; i >= 0; i--) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0) continue
-            if (!isTerminalOrAgentOsApp(row.appName, row.summary, row.body)) continue
-            const rowIsT3 = directAgentKind(row.appName) === "t3"
-            if (rowIsT3) {
-                if (!isT3Toast || !isT3MirroredSummary(row.summary) || !t3BodyMatchesTitle(row.body, agentSummary)) continue
-            } else if (!osMatchesAgentSummary(row.summary, row.body, agentSummary)) {
-                continue
-            }
+            if (!osRowMatchesRetireTarget(row.appName, row.summary, row.body, agentSummary, isT3Toast)) continue
             removeById(row.nid, true)
             replaced = true
         }
@@ -536,13 +567,8 @@ Scope {
             const toDismiss = []
             for (let j = 0; j < snapshot.length; j++) {
                 const q = snapshot[j]
-                const qIsT3 = directAgentKind(q.appName) === "t3"
-                const matched = qIsT3
-                    ? (isT3Toast && isT3MirroredSummary(q.summary) && t3BodyMatchesTitle(q.body, agentSummary))
-                    : osMatchesAgentSummary(q.summary, q.body, agentSummary)
                 const isDup = (!q.agentId || q.agentId.length === 0)
-                    && isTerminalOrAgentOsApp(q.appName, q.summary, q.body)
-                    && matched
+                    && osRowMatchesRetireTarget(q.appName, q.summary, q.body, agentSummary, isT3Toast)
                 if (isDup) {
                     if (q.nid > 0 && liveObjects[q.nid]) {
                         toDismiss.push(liveObjects[q.nid])
