@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -861,11 +862,12 @@ def collect_terminal_agents(
             needed = len(proc_list) - claimed
             if needed <= 0:
                 continue
+            bases = Counter(Path(c).name for _a, c in proc_list if c and c != home)
             for apid, acwd in proc_list:
                 if needed <= 0:
                     break
                 base = Path(acwd).name if acwd and acwd != home else ""
-                if not base:
+                if not base or bases[base] > 1:
                     continue
                 # Skip if a claimed window of this kind already matches this cwd basename
                 if claimed > 0 and any(
@@ -873,11 +875,11 @@ def collect_terminal_agents(
                     for r in pending_rows
                 ):
                     continue
-                matched_win = None
-                for w in wins:
-                    if w["addr"] not in claimed_addrs and _title_matches_cwd_base(w["title"], base):
-                        matched_win = w
-                        break
+                matching = [
+                    w for w in wins
+                    if w["addr"] not in claimed_addrs and _title_matches_cwd_base(w["title"], base)
+                ]
+                matched_win = matching[0] if len(matching) == 1 else None
                 if matched_win is not None:
                     sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
                     claimed_addrs.add(matched_win["addr"])
@@ -1023,7 +1025,8 @@ def collect_terminal_agents(
         all_agent_pids = _all_agent_desc_pids(desc_for_win)
         outer_kind_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == kind} - claimed_agent_pids
         eligible: list[tuple[int, dict[str, Any]]] = []
-        seen_agent_pids: set[int] = set()
+        # Seeded with already bound processes so their older session files (e.g. after /clear) stay dropped
+        seen_agent_pids = {int(hooks[i].get("agent_pid") or 0) for i in used_hooks} - {0}
         for idx, h in ordered_hooks:
             if idx in used_hooks:
                 continue
@@ -1051,23 +1054,26 @@ def collect_terminal_agents(
                 continue
             eligible.append((idx, h))
 
-        # 2a. Match by whole-token / path-segment cwd basename in window title first
-        unmatched_rows: list[dict[str, Any]] = []
+        # 2a. Bind by cwd basename in the window title only when it pairs one window with one hook;
+        #     two windows or two sessions in the same folder stay unbound.
+        named: list[list[int]] = []
         for row in group_rows:
-            matched = None
+            hits: list[int] = []
             for idx, h in eligible:
-                if idx in used_hooks:
-                    continue
                 h_cwd = h.get("cwd") or ""
                 base = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                if base and _title_matches_cwd_base(row["title"], base):
-                    matched = (idx, h)
-                    break
-            if matched is not None:
-                used_hooks.add(matched[0])
-                row["hook"] = matched[1]
-                if matched[1].get("cwd"):
-                    row["cwd"] = matched[1]["cwd"]
+                if idx not in used_hooks and base and _title_matches_cwd_base(row["title"], base):
+                    hits.append(idx)
+            named.append(hits)
+        hook_hits = Counter(idx for hits in named for idx in hits)
+        unmatched_rows: list[dict[str, Any]] = []
+        for row, hits in zip(group_rows, named):
+            if len(hits) == 1 and hook_hits[hits[0]] == 1:
+                matched = hooks[hits[0]]
+                used_hooks.add(hits[0])
+                row["hook"] = matched
+                if matched.get("cwd"):
+                    row["cwd"] = matched["cwd"]
             else:
                 unmatched_rows.append(row)
 
@@ -1124,6 +1130,11 @@ def collect_terminal_agents(
                 )
             ]
         )
+        # With more Claude sessions than windows (tabs/splits), each finished turn arrives as its own
+        # hook row, so an unmatched window must not report it a second time from its title.
+        if kind == "claude" and not unambiguous_count and eligible:
+            for urow in unmatched_rows:
+                urow["suppress_idle_done"] = True
         if unbound_wait or unbound_done:
             # Only suppress working->idle promotion on sibling windows while an unbound waiting hook
             # is actually present (never let a lingering done hook silence future sibling completions).
@@ -1179,6 +1190,21 @@ def collect_terminal_agents(
                         "eventTs": h_ts,
                     }
                 )
+
+    # A blocked hook under a spinner next to a busy hook under an idle '✳' means two title guesses are
+    # crossed: Claude titles are topic summaries, so a folder name in one proves little. Swap them back.
+    for win_pid in shared_windows_by_pid:
+        bound = [r for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == "claude" and r["hook"]]
+        blocked = [r for r in bound if r["hook"].get("status") == "waiting" and has_spinner(r["title"])]
+        stalled = [
+            r for r in bound
+            if r["hook"].get("status") == "working"
+            and r["title"].lstrip().startswith("✳")
+            and now - float(r["hook"].get("ts", 0)) > 6
+        ]
+        for one, two in zip(blocked, stalled):
+            for key in ("hook", "cwd", "agent_pid", "pid_set"):
+                one[key], two[key] = two.get(key), one.get(key)
 
     for row in pending_rows:
         addr = row["addr"]

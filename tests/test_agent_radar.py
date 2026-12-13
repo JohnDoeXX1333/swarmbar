@@ -1978,6 +1978,91 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(by_r3["win:0xw2"]["status"], "done")
                 self.assertIn("win:0xw2", {n["agentId"] for n in r3["nudges"]})
 
+    def test_round13_shared_pid_unique_binding_crossed_guess_superseded_hook_and_single_done(self) -> None:
+        now = time.time()
+
+        def win(addr: str, title: str, pid: int) -> dict:
+            return {"class": "com.mitchellh.ghostty", "address": addr, "workspace": {"id": 1}, "title": title, "pid": pid}
+
+        def hook(status: str, apid: int, shell: int, term: int, cwd: str, age: float) -> dict:
+            return {"kind": "claude", "status": status, "ts": now - age, "message": "Approve", "cwd": cwd,
+                    "agent_pid": apid, "ancestors": [apid, shell, term]}
+
+        def tree(term: int, *procs: tuple) -> tuple:
+            children = {term: [shell for shell, _a, _c in procs]}
+            info = {term: ("ghostty", "ghostty", "/tmp")}
+            for shell, apid, cwd in procs:
+                children[shell] = [apid]
+                info[shell] = ("zsh", "zsh", cwd)
+                info[apid] = ("claude", "/usr/bin/claude", cwd)
+            return children, info
+
+        # 1. Two windows and two sessions in ONE folder: the folder name cannot say which window is blocked
+        children, info = tree(900, (901, 911, "/home/u/repo"), (902, 912, "/home/u/repo"))
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xA", "✳ repo docs", 900), win("0xB", "✳ repo tests", 900)], children, info,
+            [hook("waiting", 912, 902, 900, "/home/u/repo", 1), hook("done", 911, 901, 900, "/home/u/repo", 2)], now,
+        )
+        by_id = {a["id"]: a for a in agents}
+        self.assertEqual([a["id"] for a in agents if a["status"] == "waiting"], ["hook:claude:912"])
+        self.assertTrue(by_id["hook:claude:912"]["ambiguousAddress"])
+
+        # 2. A topic title holding another session's folder name must not hide that session's prompt
+        children, info = tree(100, (101, 102, "/home/u/api"), (103, 104, "/home/u/docs"))
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xA", "⠂ Update docs for v2", 100), win("0xB", "✳ Review PR", 100)], children, info,
+            [hook("waiting", 104, 103, 100, "/home/u/docs", 1), hook("working", 102, 101, 100, "/home/u/api", 9)], now,
+        )
+        self.assertEqual({a["id"]: a["status"] for a in agents}, {"win:0xA": "working", "win:0xB": "waiting"})
+
+        # 3. An older hook file from a session the same process replaced (/clear) must not come back
+        children, info = tree(100, (101, 102, "/home/u/swarmbar"), (103, 104, "/home/u/site"))
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xA", "⠂ Fix swarmbar hook race", 100), win("0xB", "✳ Write manual", 100)], children, info,
+            [hook("working", 102, 101, 100, "/home/u/swarmbar", 2), hook("idle", 104, 103, 100, "/home/u/site", 120),
+             hook("waiting", 102, 101, 100, "/home/u/swarmbar", 1500)], now,
+        )
+        self.assertEqual({a["id"]: a["status"] for a in agents}, {"win:0xA": "working", "win:0xB": "idle"})
+
+        # 4. More sessions than windows: one finished turn gives exactly one Done row and one nudge,
+        #    also when the title flips one poll before the Stop hook is written
+        children, info = tree(900, (901, 911, "/home/u/parser"), (902, 912, "/home/u/other"))
+        for hook_is_late in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                t_cur = [now]
+                title = ["⠂ Fix bug"]
+                hooks = [hook("working", 911, 901, 900, "/home/u/parser", 1)]
+                with (
+                    mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                    mock.patch.object(ar, "RUNTIME_DIR", root),
+                    mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                    mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                    mock.patch.object(ar, "PERSIST_DIR", root),
+                    mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                    mock.patch.object(ar, "scan_proc_tree", return_value=(children, info)),
+                    mock.patch.object(ar, "load_hooks", side_effect=lambda *a, **k: list(hooks)),
+                    mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                    mock.patch.object(ar, "get_hypr_clients", side_effect=lambda: (
+                        [win("0xA", title[0], 900), win("0xB", "~/notes", 900)], "", "", True)),
+                    mock.patch.object(ar, "signal_waybar"),
+                    mock.patch.object(ar.time, "time", side_effect=lambda: t_cur[0]),
+                ):
+                    ar.build_snapshot(emit_nudges=True)
+                    seen = []
+                    title[0] = "✳ Fix bug"
+                    if hook_is_late:
+                        t_cur[0] += 2
+                        seen += ar.build_snapshot(emit_nudges=True)["nudges"]
+                    t_cur[0] += 2
+                    hooks[:] = [{**hooks[0], "status": "done", "ts": t_cur[0] - 0.5}]
+                    for _ in range(2):
+                        snap = ar.build_snapshot(emit_nudges=True)
+                        seen += snap["nudges"]
+                        t_cur[0] += 2
+                    self.assertEqual([a["id"] for a in snap["agents"] if a["status"] == "done"], ["hook:claude:911"])
+                    self.assertEqual([n["agentId"] for n in seen], ["hook:claude:911"])
+
 
 if __name__ == "__main__":
     unittest.main()
