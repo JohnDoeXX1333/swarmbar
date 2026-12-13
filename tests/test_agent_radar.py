@@ -2,6 +2,7 @@
 """Unit and regression tests for Swarmbar (agent-radar.py)."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import subprocess
@@ -69,6 +70,77 @@ def make_t3_db(path: Path) -> sqlite3.Connection:
     )
     conn.execute("INSERT INTO projection_projects VALUES ('p1', 'demo-proj')")
     return conn
+
+
+class FakeTerminal:
+    """One terminal process owning a window per session, each running Claude, driven through the real hooks."""
+
+    def __init__(self, root: Path, folders: list[str]) -> None:
+        self.root, self.clock, self.glyph = root, [time.time()], {}
+        self.children: dict[int, list[int]] = {100: []}
+        self.info: dict[int, tuple[str, str, str]] = {}
+        self.sessions: dict[str, tuple[int, int, str]] = {}
+        for n, folder in enumerate(folders):
+            shell, agent = 101 + 2 * n, 102 + 2 * n
+            self.children[100].append(shell)
+            self.children[shell] = [agent]
+            self.info[shell] = ("zsh", "zsh", f"/home/u/{folder}")
+            self.info[agent] = ("claude", "claude", f"/home/u/{folder}")
+            self.sessions[folder] = (agent, shell, f"/home/u/{folder}")
+            self.glyph[folder] = "\u2802"
+
+    def __enter__(self) -> "FakeTerminal":
+        root = self.root
+        paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                 "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                 "ACKED_FILE": root / "p" / "acked.json", "T3_DB": root / "none.sqlite"}
+        self.stack = contextlib.ExitStack()
+        self.stack.enter_context(mock.patch.multiple(ar, **paths))
+        for target, value in (("signal_waybar", mock.Mock()), ("time", None)):
+            if target == "time":
+                self.stack.enter_context(mock.patch.object(ar.time, "time", lambda: self.clock[0]))
+            else:
+                self.stack.enter_context(mock.patch.object(ar, target, value))
+        self.stack.enter_context(mock.patch.object(ar, "get_hypr_clients", lambda: (self.clients(), "0xZ", "other", True)))
+        self.stack.enter_context(mock.patch.object(ar, "scan_proc_tree", lambda: (self.children, self.info)))
+        self.stack.enter_context(mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stack.close()
+
+    def clients(self) -> list[dict]:
+        # Titles are the session's topic, never its folder, so no window can be matched to a session by name
+        return [{"class": "com.mitchellh.ghostty", "address": f"0x{n}", "workspace": {"id": 1}, "pid": 100,
+                 "title": f"{self.glyph[folder]} Topic {folder}"} for n, folder in enumerate(self.sessions)]
+
+    def tick(self, seconds: float) -> None:
+        self.clock[0] += seconds
+
+    def hook(self, folder: str, ev: str, **payload) -> None:
+        agent, shell, cwd = self.sessions[folder]
+        transcript = self.root / f"{folder}.jsonl"
+        transcript.touch()
+        fake_in = mock.Mock()
+        fake_in.isatty.return_value = False
+        fake_in.read.return_value = json.dumps({"session_id": folder, "cwd": cwd, "transcript_path": str(transcript), **payload})
+        record = self.root / "hooks" / f"{folder}.json"
+        before = record.read_text() if record.exists() else ""
+        with mock.patch.object(ar.sys, "stdin", fake_in):
+            ar.cmd_hook(ev)
+        if record.exists() and record.read_text() != before:
+            data = json.loads(record.read_text())
+            data.update(agent_pid=agent, pid=agent, ancestors=[agent, shell, 100])
+            record.write_text(json.dumps(data))
+
+    def interrupt(self, folder: str) -> None:
+        stamp = datetime.fromtimestamp(self.clock[0], tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        with open(self.root / f"{folder}.jsonl", "a") as fh:
+            fh.write(json.dumps({"type": "user", "timestamp": stamp, "message": {
+                "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}) + "\n")
+
+    def poll(self) -> dict:
+        return ar.build_snapshot(emit_nudges=True)
 
 
 class SwarmbarRegressionTests(unittest.TestCase):
@@ -2228,7 +2300,8 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 late = fire("notification", "sub", **note)
                 self.assertEqual((late["waiting_agent_id"], late["ts"]), ("a1", asked["ts"]))
                 self.assertEqual(fire("posttoolbatch", "sub")["status"], "waiting")  # main agent's own batch
-                self.assertEqual(fire("posttooluse", "sub", tool_name="Write", agent_id="a1")["status"], "working")
+                # Answered: the prompt clears, and the main turn that ended behind it stays ended (round 23)
+                self.assertEqual(fire("posttooluse", "sub", tool_name="Write", agent_id="a1")["status"], "done")
 
                 # A denied tool only ever produces the batch event, after unrelated tools of that batch
                 fire("permissionrequest", "main", tool_name="Bash")
@@ -2920,6 +2993,94 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
                     conn.commit()
                     self.assertEqual(poll(), ("done", ["ai"]), (listed, minutes))
                 conn.close()
+
+    def test_round23_api_error_is_announced_when_windows_cannot_be_told_apart(self) -> None:
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["api", "web"]) as t:
+            t.hook("api", "userpromptsubmit")
+            t.tick(1)
+            t.hook("web", "userpromptsubmit")
+            t.tick(3)
+            t.poll()
+            t.tick(4)
+            t.poll()
+            t.hook("api", "stopfailure", error="server_error", last_assistant_message="API Error: 529 overloaded")
+            t.glyph["api"] = "\u2733"
+            t.tick(1)
+            kinds: list[str] = []
+            for after in (0, 3, 20, 300):
+                t.tick(after)
+                snap = t.poll()
+                kinds += [n["kind"] for n in snap["nudges"]]
+                failed = [(a["status"], a["detail"]) for a in snap["agents"] if a["status"] == "error"]
+                self.assertEqual(failed, [("error", "API Error: 529 overloaded")], after)
+            self.assertEqual(kinds, ["error"])
+
+    def test_round23_esc_in_one_window_does_not_hide_another_sessions_finish(self) -> None:
+        for gap in (5, 30):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["api", "web"]) as t:
+                t.hook("api", "userpromptsubmit")
+                t.tick(1)
+                t.hook("web", "userpromptsubmit")
+                t.tick(3)
+                t.poll()
+                t.tick(4)
+                t.poll()
+                t.interrupt("api")
+                t.glyph["api"] = "\u2733"
+                t.tick(2)
+                t.poll()
+                t.tick(gap)
+                t.hook("web", "stop")
+                t.glyph["web"] = "\u2733"
+                t.tick(1)
+                kinds: list[str] = []
+                for after in (0, 4, 20, 300):
+                    t.tick(after)
+                    kinds += [n["kind"] for n in t.poll()["nudges"]]
+                self.assertEqual(kinds.count("ai"), 1, (gap, kinds))
+
+    def test_round23_background_agent_prompt_does_not_cause_repeated_done(self) -> None:
+        for dropped_stop in (False, True):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["app"]) as t:
+                ask = {"tool_name": "Bash", "agent_id": "a1", "tool_input": {"command": "make"}}
+                t.hook("app", "userpromptsubmit")
+                t.tick(8)
+                t.poll()
+                if dropped_stop:
+                    t.hook("app", "permissionrequest", **ask)
+                    t.tick(1)
+                    t.hook("app", "stop")  # the main turn ends behind the open prompt
+                    t.glyph["app"] = "\u2733"
+                    t.tick(4)
+                    snap = t.poll()
+                    self.assertEqual([a["status"] for a in snap["agents"]], ["waiting"])
+                else:
+                    t.hook("app", "stop")
+                    t.glyph["app"] = "\u2733"
+                    t.tick(1)
+                    t.poll()
+                    t.tick(20)
+                    t.hook("app", "permissionrequest", **ask)
+                    t.tick(1)
+                    self.assertEqual([a["status"] for a in t.poll()["agents"]], ["waiting"])
+                t.tick(5)
+                t.hook("app", "posttooluse", **ask)  # approved
+                t.tick(1)
+                snap = t.poll()
+                self.assertEqual([a["status"] for a in snap["agents"]], ["done"], dropped_stop)
+                # Told once: when the turn ended, or, if a prompt hid that, when the prompt was answered
+                self.assertEqual([n["kind"] for n in snap["nudges"]], ["ai"] if dropped_stop else [], dropped_stop)
+                kinds: list[str] = []
+                for n in range(3):
+                    t.tick(15)
+                    t.hook("app", "posttooluse", tool_name="Read", agent_id="a1", tool_input={"file_path": f"f{n}"})
+                    t.tick(1)
+                    kinds += [x["kind"] for x in t.poll()["nudges"]]
+                    t.tick(7)
+                    snap = t.poll()
+                    kinds += [x["kind"] for x in snap["nudges"]]
+                    self.assertEqual([a["status"] for a in snap["agents"]], ["done"], (dropped_stop, n))
+                self.assertEqual(kinds, [], dropped_stop)
 
 
 if __name__ == "__main__":

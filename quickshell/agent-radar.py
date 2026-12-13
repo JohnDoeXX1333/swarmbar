@@ -816,12 +816,27 @@ def _keep_session_ids(agents: list[dict[str, Any]], prev_lookup: dict[str, Any])
         a["id"] = aid
 
 
+def _recent_stop(hooks: list[dict[str, Any]], pids: set[int], now: float) -> float:
+    """When the latest Esc or API error in the last 15 s happened in one of these processes, else 0."""
+    times = [
+        float(h.get("interrupted_at", 0)) if h.get("interrupted") else float(h.get("ts", 0))
+        for h in hooks
+        if int(h.get("agent_pid") or 0) in pids
+        and (
+            (h.get("interrupted") and now - float(h.get("interrupted_at", 0)) < 15)
+            or (h.get("status") == "error" and now - float(h.get("ts", 0)) < 15)
+        )
+    ]
+    return max(times, default=0.0)
+
+
 def _unbound_hook_row(kind: str, h: dict[str, Any], anchor: dict[str, Any], home: str, idx: int = 0) -> dict[str, Any]:
     """Row for a waiting or finished session that no window can be named for."""
     h_ts = float(h.get("ts", 0))
     h_cwd = h.get("cwd") or ""
     proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-    status = "waiting" if h.get("status") == "waiting" else "done"
+    status = h.get("status") if h.get("status") in ("waiting", "error") else "done"
+    detail = {"waiting": h.get("message") or "Needs approval", "error": h.get("message") or "Run failed"}.get(status, proj)
     return {
         "id": f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}",
         "source": "terminal",
@@ -829,7 +844,7 @@ def _unbound_hook_row(kind: str, h: dict[str, Any], anchor: dict[str, Any], home
         "title": proj or f"{kind.capitalize()} session",
         "project": proj,
         "status": status,
-        "detail": (h.get("message") or "Needs approval") if status == "waiting" else proj,
+        "detail": detail,
         "workspace": anchor["ws"],
         "address": anchor.get("address") or anchor.get("addr"),
         "ambiguousAddress": True,
@@ -1330,6 +1345,13 @@ def collect_terminal_agents(
             ]
         )
         min_wait_ts = min((float(h.get("ts", 0)) for _idx, h in unbound_wait), default=0.0)
+        unbound_failed = [
+            (idx, h)
+            for idx, h in eligible
+            if idx not in used_hooks and h.get("status") == "error" and (now - float(h.get("ts", 0))) < 2 * 3600
+        ]
+        group_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == kind}
+        stop_at = _recent_stop(hooks, group_pids, now) if kind == "claude" else 0.0
         unbound_done = (
             []
             if all_spinning
@@ -1346,6 +1368,7 @@ def collect_terminal_agents(
                         and (now - float(h.get("ts", 0))) <= 30.0
                     )
                     or not unambiguous_count
+                    or (stop_at and float(h.get("ts", 0)) >= stop_at - 1.0 and (now - float(h.get("ts", 0))) <= 30.0)
                     or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
                     or _session_key(kind, h) in unbound_before
                 )
@@ -1356,7 +1379,7 @@ def collect_terminal_agents(
         if kind == "claude" and not unambiguous_count and eligible:
             for urow in unmatched_rows:
                 urow["suppress_idle_done"] = True
-        if unbound_wait or unbound_done:
+        if unbound_wait or unbound_done or unbound_failed:
             # Only suppress working->idle promotion on sibling windows while an unbound waiting hook
             # is actually present (never let a lingering done hook silence future sibling completions).
             if unbound_wait:
@@ -1364,7 +1387,7 @@ def collect_terminal_agents(
                     urow["suppress_idle_done"] = True
             unclaimed_wins = [w for w in shared_windows_by_pid.get(win_pid, []) if w["addr"] not in claimed_addrs]
             anchor = unmatched_rows[0] if unmatched_rows else (unclaimed_wins[0] if unclaimed_wins else group_rows[0])
-            for idx, h in unbound_wait + unbound_done:
+            for idx, h in unbound_wait + unbound_failed + unbound_done:
                 used_hooks.add(idx)
                 unbound_waiting_agents.append(_unbound_hook_row(kind, h, anchor, home, idx))
 
@@ -1375,14 +1398,7 @@ def collect_terminal_agents(
         term_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == "claude"}
         # An interrupted or failed session may be in a window no hook could be named for, which must not
         # report it done
-        if any(
-            int(h.get("agent_pid") or 0) in term_pids
-            and (
-                (h.get("interrupted") and now - float(h.get("interrupted_at", 0)) < 15)
-                or (h.get("status") == "error" and now - float(h.get("ts", 0)) < 15)
-            )
-            for h in hooks
-        ):
+        if _recent_stop(hooks, term_pids, now):
             for row in rows:
                 row["suppress_idle_done"] = True
         for row in rows:
@@ -2596,6 +2612,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 ws_tag = f"WS {a['workspace']}" if a.get("workspace") else a["source"].upper()
                 kind_names = {"t3": "T3 Code", "omp": "OMP", "pi": "Pi", "agy": "Agy", "claude": "Claude", "codex": "Codex", "herdr": "Herdr"}
                 kind_label = kind_names.get(a["kind"], a["kind"].capitalize())
+                # A prompt answered after the turn ended brings the same finish back, which was announced before
+                already_told = (
+                    prev_st == "waiting"
+                    and not same_status_new_episode
+                    and event_ts > 0
+                    and event_ts <= float(prev.get("done_event_ts", 0) or 0) + 1.0
+                )
                 fresh_idle_done = (
                     st == "done"
                     and prev_st == "idle"
@@ -2633,6 +2656,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     and (prev_st in ("working", "waiting") or fresh_idle_done or same_status_new_episode or fresh_unseen)
                     and not is_acked
                     and not viewing
+                    and not already_told
                 ):
                     nudges.append(
                         {
@@ -2684,6 +2708,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 "acked_status": acked_status,
                 "acked_at": acked_at,
                 "live_alert": live_alert,
+                "done_event_ts": event_ts if st == "done" else float(prev.get("done_event_ts", 0) or 0),
             }
 
         raw_agents.sort(
@@ -3021,6 +3046,9 @@ def cmd_hook(event: str) -> None:
                             return
                         # The main turn ending or idling leaves a background subagent's prompt open
                         if subagent_asked and not is_subagent_hook and (ev in ("stop", "stopfailure") or status == "idle"):
+                            if ev in ("stop", "stopfailure"):
+                                prev["main_over"] = {"status": status, "message": message[:120], "ts": now_ts}
+                                _atomic_write_json(target, prev)
                             return
                     # Preserve an unread 'done' or 'error' record when Claude fires its 60s idle_prompt reminder
                     if (
@@ -3055,9 +3083,17 @@ def cmd_hook(event: str) -> None:
                 prev.get("status") != "waiting" or str(prev.get("waiting_agent_id") or "") != hook_agent_id
             ):
                 return
-            # Background subagents keep reporting after the main turn is interrupted: their events must not
-            # move the point the transcript is read from
+            # Background subagents keep reporting after the main turn is interrupted or has ended: their events
+            # must not move the point the transcript is read from, nor bring a finished turn back to "working"
             rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if is_subagent_hook else now_ts
+            if is_subagent_hook:
+                over = prev.get("main_over")
+                if not over and prev.get("status") in ("done", "error"):
+                    over = {"status": prev["status"], "message": prev.get("message", ""), "ts": prev.get("ts", now_ts)}
+                if over:
+                    rec["main_over"] = over
+                    if ev in ("posttooluse", "posttoolbatch") and status == "working":
+                        rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]))
             _atomic_write_json(target, rec)
             wrote = True
         finally:
