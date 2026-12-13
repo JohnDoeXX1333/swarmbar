@@ -30,6 +30,9 @@ fi
 if [[ ! -f "$QS_DIR/qmldir" ]]; then
   install -m 644 "$SCRIPT_DIR/quickshell/qmldir.example" "$QS_DIR/qmldir"
 else
+  if [[ -s "$QS_DIR/qmldir" && -n "$(tail -c1 "$QS_DIR/qmldir")" ]]; then
+    printf '\n' >> "$QS_DIR/qmldir"
+  fi
   grep -q "singleton Theme " "$QS_DIR/qmldir" || echo "singleton Theme 1.0 Theme.qml" >> "$QS_DIR/qmldir"
   grep -q "singleton Swarm " "$QS_DIR/qmldir" || echo "singleton Swarm 1.0 Swarm.qml" >> "$QS_DIR/qmldir"
   grep -q "SwarmGlyph " "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"

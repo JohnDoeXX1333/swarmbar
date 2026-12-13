@@ -1314,6 +1314,7 @@ Scope {
                                                     Text {
                                                         Layout.fillWidth: true
                                                         text: model.title
+                                                        textFormat: Text.PlainText
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontSans
                                                         font.pixelSize: 13
@@ -1328,6 +1329,7 @@ Scope {
                                                             const sub = (model.detail && model.detail.length > 0) ? model.detail : model.project
                                                             return sub ? (k + " · " + sub) : k
                                                         }
+                                                        textFormat: Text.PlainText
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontSans
                                                         font.pixelSize: 11
@@ -1339,6 +1341,7 @@ Scope {
                                                         text: (model.detail && model.detail.length > 0)
                                                             ? model.detail
                                                             : (model.status === "error" ? "Run failed" : "Waiting for your reply")
+                                                        textFormat: Text.PlainText
                                                         elide: Text.ElideRight
                                                         font.family: Theme.fontMono
                                                         font.pixelSize: 11

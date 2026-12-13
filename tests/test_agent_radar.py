@@ -465,11 +465,16 @@ class SwarmbarRegressionTests(unittest.TestCase):
                         }))
                     self.assertEqual(cm.exception.code, 1)
 
-                # Malformed settings.json (list/int types) must not crash build_spawn_meta
+                # Malformed settings.json (list/int types) must not crash build_spawn_meta,
+                # and built-in drivers remain enabled when absent from providerInstances
                 settings_p.write_text(json.dumps({"providerInstances": {}, "favorites": 123, "providerModelPreferences": {"claudeAgent": {"hiddenModels": 99}}}))
                 meta_bad = ar.build_spawn_meta()
                 self.assertTrue(meta_bad["available"])
-                self.assertEqual(meta_bad["models"], [])
+                self.assertEqual([m["key"] for m in meta_bad["models"]], ["claudeAgent/claude-opus-5-5"])
+                # Explicit enabled: false on a built-in driver must keep it disabled
+                settings_p.write_text(json.dumps({"providerInstances": {"claudeAgent": {"enabled": False}, "codex": {"enabled": False}}}))
+                meta_disabled = ar.build_spawn_meta()
+                self.assertEqual(meta_disabled["models"], [])
                 settings_p.write_text(json.dumps([1, 2, 3]))
                 meta_list = ar.build_spawn_meta()
                 self.assertTrue(meta_list["available"])
@@ -506,6 +511,215 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertIn("effort=high", called_argv)
                 self.assertEqual(called_argv[-2:], ["p-new", "-"])
                 self.assertEqual(mrun.call_args[1]["input"], big_prompt)
+
+    def test_shared_pid_spinner_hooks_and_herdr_window_priority(self) -> None:
+        now = time.time()
+        clients = [
+            {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 2}, "title": "⠂ Fix login bug", "pid": 5000},
+            {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 3}, "title": "zsh", "pid": 5000},
+            {"class": "com.mitchellh.ghostty", "address": "0x3", "workspace": {"id": 4}, "title": "herdr session", "pid": 6000},
+            {"class": "zen", "address": "0x4", "workspace": {"id": 5}, "title": "herdr docs - Zen Browser", "pid": 7000},
+        ]
+        children = {5000: [5001, 5002], 6000: [6001], 7000: []}
+        info = {
+            5000: ("ghostty", "ghostty", "/tmp"),
+            5001: ("claude", "/usr/bin/claude", "/home/dev/repo-a"),
+            5002: ("zsh", "zsh", "/tmp"),
+            6000: ("ghostty", "ghostty", "/tmp"),
+            6001: ("herdr", "/usr/bin/herdr", "/tmp"),
+            7000: ("zen", "zen", "/tmp"),
+        }
+        # Unrelated hook from a T3 Claude session (different PID tree) must NEVER bind to 0x1
+        unrelated_hook = {
+            "kind": "claude",
+            "status": "waiting",
+            "ts": now - 5,
+            "message": "Unrelated T3 prompt",
+            "cwd": "/home/dev/login",
+            "agent_pid": 9999,
+            "ancestors": [9998],
+        }
+        agents, wins = ar.collect_terminal_agents(clients, children, info, [unrelated_hook], now)
+        # Braille spinner + live claude descendant keeps 0x1 working; plain shell 0x2 is excluded
+        self.assertEqual([a["id"] for a in agents], ["win:0x1"])
+        self.assertEqual(agents[0]["status"], "working")
+        # Browser titled "herdr docs" must NOT hijack herdr_window from the real terminal running herdr
+        self.assertEqual(wins["herdr"]["address"], "0x3")
+
+        # Now 0x1 settles to ✳ idle title with a same-terminal waiting hook (even when cwd basename is not in title)
+        clients[0]["title"] = "✳ Fix login bug"
+        own_hook = {
+            "kind": "claude",
+            "status": "waiting",
+            "ts": now - 2,
+            "message": "Approve Bash",
+            "cwd": "/home/dev/repo-a",
+            "agent_pid": 5001,
+            "ancestors": [5000, 5001],
+        }
+        agents2, _ = ar.collect_terminal_agents(clients, children, info, [unrelated_hook, own_hook], now)
+        self.assertEqual(len(agents2), 1)
+        self.assertEqual(agents2[0]["status"], "waiting")
+        self.assertEqual(agents2[0]["detail"], "Approve Bash")
+
+    def test_same_status_new_episode_and_warm_unseen_nudge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t0 = time.time() - 20
+            row_wait_1 = {
+                "id": "t3:th-ep",
+                "source": "t3",
+                "kind": "t3",
+                "title": "Rapid approval thread",
+                "project": "demo",
+                "status": "waiting",
+                "detail": "1 pending approval",
+                "workspace": 2,
+                "address": "0x2",
+                "threadId": "th-ep",
+                "updatedAt": t0,
+                "eventTs": t0,
+            }
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                # Cold start seeds state without flooding nudges
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [dict(row_wait_1)]}, {"t3": True}, "", "")):
+                    snap1 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(snap1["nudges"], [])
+
+                # User acks the first waiting request
+                ar.cmd_ack("t3:th-ep")
+
+                # A second approval lands with a newer pending_since while still 'waiting',
+                # AND a brand-new unseen thread fails immediately on a warm daemon
+                t1 = time.time() - 1
+                row_wait_2 = dict(row_wait_1, updatedAt=t1, eventTs=t1)
+                row_new_err = {
+                    "id": "t3:th-new-err",
+                    "source": "t3",
+                    "kind": "t3",
+                    "title": "Instant failure",
+                    "project": "demo",
+                    "status": "error",
+                    "detail": "Run failed",
+                    "workspace": 2,
+                    "address": "0x2",
+                    "threadId": "th-new-err",
+                    "updatedAt": t1,
+                    "eventTs": t1,
+                }
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [row_wait_2, row_new_err]}, {"t3": True}, "", "")):
+                    snap2 = ar.build_snapshot(emit_nudges=True)
+                nudge_ids = {n["agentId"] for n in snap2["nudges"]}
+                self.assertIn("t3:th-ep", nudge_ids)
+                self.assertIn("t3:th-new-err", nudge_ids)
+                by_id = {a["id"]: a for a in snap2["agents"]}
+                self.assertFalse(by_id["t3:th-ep"]["acked"])
+                self.assertEqual(by_id["t3:th-ep"]["status"], "waiting")
+
+    def test_classic_hyprland_invalid_dispatcher_falls_back(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "hl.dsp.focus" in " ".join(cmd):
+                return mock.Mock(returncode=0, stdout="Invalid dispatcher\n", stderr="")
+            return mock.Mock(returncode=0, stdout="ok\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            snap = {
+                "agents": [{
+                    "id": "win:0xabc",
+                    "source": "terminal",
+                    "kind": "claude",
+                    "title": "Fix tests",
+                    "status": "waiting",
+                    "workspace": 3,
+                    "address": "0xabc",
+                    "threadId": "",
+                }]
+            }
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "build_snapshot", return_value=snap),
+                mock.patch.object(ar.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                ar.cmd_focus("win:0xabc")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], ["hyprctl", "dispatch", "focuswindow", "address:0xabc"])
+
+    def test_t3_subagent_handoff_and_pending_background_tasks_stay_working(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+            conn.execute("ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN completion_delivery_state TEXT")
+            conn.execute("ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN updated_at TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                  provider_thread_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  status TEXT,
+                  updated_at TEXT,
+                  payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_effect_outbox (
+                  effect_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  effect_type TEXT NOT NULL,
+                  status TEXT NOT NULL
+                );
+                """
+            )
+            # 1. Parent whose subagent JUST completed (completion_delivery_state='claimed') before parent wake run starts
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-handoff', 'p1', 'Swarmbar', 'antigravity', ?, NULL, NULL, '{}', 'pt-h')",
+                (iso_ago(60),),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('r-h1', 'th-handoff', 1, 'completed', ?, ?)",
+                (iso_ago(90), iso_ago(60)),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-h1', 'th-handoff', 'ch-h1', 'completed', ?, 'claimed', ?)",
+                (iso_ago(2), iso_ago(2)),
+            )
+            # 2. Parent whose turn completed while awaiting a background command in pendingBackgroundTasks
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-bg', 'p1', 'Aicharli', 'antigravity', ?, NULL, NULL, '{}', 'pt-bg')",
+                (iso_ago(600),),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('r-bg1', 'th-bg', 1, 'completed', ?, ?)",
+                (iso_ago(700), iso_ago(600)),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-bg', 'th-bg', 'idle', ?, ?)",
+                (iso_ago(600), json.dumps({"pendingBackgroundTasks": [{"taskId": "call_1", "awaited": True, "kind": "command"}]})),
+            )
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(ar, "T3_DB", db):
+                agents = ar.collect_t3_agents({"workspace": 2, "address": "0x2"}, time.time(), {})
+            by_id = {a["id"]: a for a in agents}
+            self.assertEqual(by_id["t3:th-handoff"]["status"], "working")
+            self.assertIn("waking after subagent", by_id["t3:th-handoff"]["detail"])
+            self.assertEqual(by_id["t3:th-bg"]["status"], "working")
+            self.assertIn("background task", by_id["t3:th-bg"]["detail"])
 
 
 if __name__ == "__main__":

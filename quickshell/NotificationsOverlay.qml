@@ -280,13 +280,26 @@ Scope {
         return false
     }
 
+    function isGenericAgentTitle(norm) {
+        if (!norm) return true
+        const generic = [
+            "claude", "claude code", "t3 code", "t3code", "codex",
+            "opencode", "omp", "herdr", "ghostty", "kitty",
+            "alacritty", "wezterm", "foot", "konsole", "terminal", "agent"
+        ]
+        for (let i = 0; i < generic.length; i++) {
+            if (norm === generic[i]) return true
+        }
+        return false
+    }
+
     // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
     // Rules:
     // - Non-agent, non-terminal apps (Firefox, Slack, pacman, Thunderbird, Spotify) ALWAYS pass through.
     // - Direct agent apps only suppress status/lifecycle alerts (not "Update available" / "Login expired").
     // - Terminal OSC notifications suppress completion duplicates (Swarmbar tracks spinner stop) and
-    //   any alert that already matches an active/recent Swarmbar card, while preserving unhooked
-    //   waiting/approval alerts so no permission prompt is ever lost.
+    //   any alert that already matches a specific active/recent Swarmbar card, while preserving unhooked
+    //   waiting/approval alerts unless an active sticky waiting card for that specific session already exists.
     function isSwarmbarOwnedOsNotif(appName, summary, body) {
         const directAgent = isDirectAgentOsApp(appName)
         const termApp = isTerminalOsApp(appName, summary)
@@ -296,18 +309,21 @@ Scope {
         const b = normalizeMatchText(rawBody)
         const s = normalizeMatchText(summary)
         const combined = (s + " " + b).trim()
-        const isSysNotice = /\b(update available|new version|login|sign in|signed out|session expired|auth|quota|billing|subscription)\b/.test(combined)
+        const isSysNotice = /\b(update available|new version|login required|login expired|please log in|sign in required|please sign in|signed out|session expired|authentication required|authentication failed|quota exceeded|rate limit|billing issue|subscription expired)\b/.test(combined)
         if (isSysNotice) return false
 
-        if (matchesActiveOrRecentAgentToast(summary, body)) return true
-
         if (directAgent) {
+            if (matchesActiveOrRecentAgentToast(summary, body)) return true
             return /\b(complete|completed|done|finished|ready|waiting|input|approval|permission|turn|failed|error|thread)\b/.test(combined)
         }
 
         const isNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
         const isCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
-        if (isNeedsInput) return false
+        if (isNeedsInput) {
+            return matchesActiveWaitingAgentToast(summary, body)
+        }
+
+        if (matchesActiveOrRecentAgentToast(summary, body)) return true
 
         if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|claude(?:\s+code)?|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b) && isCompletion) {
             return true
@@ -323,11 +339,21 @@ Scope {
 
     function osMatchesAgentSummary(osSummary, osBody, agentSummary) {
         const needle = normalizeMatchText(agentSummary)
-        if (needle.length < 6) return false
+        if (needle.length < 6 || isGenericAgentTitle(needle)) return false
         const hay = normalizeMatchText((osSummary || "") + " " + (osBody || ""))
         if (hay.indexOf(needle) !== -1) return true
         // Handle 60-char truncation on Swarmbar summaries vs full OS bodies
         if (needle.length >= 24 && hay.indexOf(needle.slice(0, 24)) !== -1) return true
+        return false
+    }
+
+    function matchesActiveWaitingAgentToast(osSummary, osBody) {
+        for (let i = 0; i < activeModel.count; i++) {
+            const row = activeModel.get(i)
+            if (row.agentId && row.agentId.length > 0 && row.sticky && row.tone === "attention" && !row.dismissing) {
+                if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
+            }
+        }
         return false
     }
 
@@ -466,10 +492,30 @@ Scope {
                 if (!activeModel.get(i).sticky) { victim = i; break }
             }
             if (victim < 0) victim = activeModel.count - 1
-            removeById(activeModel.get(victim).nid, true)
+            removeById(activeModel.get(victim).nid, true, true)
         }
         activeModel.insert(0, entry)
         return true
+    }
+
+    function drainQueue(allowChime) {
+        if (paused || queuedEntries.length === 0) return
+        const slots = 5 - activeModel.count
+        if (slots <= 0) return
+        const q = queuedEntries.slice()
+        const take = Math.min(slots, q.length)
+        // Reveal the newest queued items first while keeping older overflow queued until cards close
+        const batch = q.splice(q.length - take, take)
+        queuedEntries = q
+        let chimed = false
+        for (let i = 0; i < batch.length; i++) {
+            const entry = batch[i]
+            insertOrUpdateCard(entry)
+            if (allowChime && !chimed && entry.kind !== "low") {
+                playChime(entry.kind)
+                chimed = true
+            }
+        }
     }
 
     function requestDismiss(nid) {
@@ -491,7 +537,7 @@ Scope {
         }
     }
 
-    function removeById(nid, notifyDaemon) {
+    function removeById(nid, notifyDaemon, skipDrain) {
         for (let i = 0; i < activeModel.count; i++) {
             if (activeModel.get(i).nid === nid) {
                 activeModel.remove(i)
@@ -504,6 +550,9 @@ Scope {
             if (notifyDaemon) {
                 try { obj.dismiss() } catch (e) {}
             }
+        }
+        if (!skipDrain && !paused && queuedEntries.length > 0 && activeModel.count < 5) {
+            drainQueue(false)
         }
     }
 
@@ -544,20 +593,10 @@ Scope {
                 }
             }
             while (activeModel.count > 0) {
-                removeById(activeModel.get(0).nid, true)
+                removeById(activeModel.get(0).nid, true, true)
             }
         } else if (queuedEntries.length > 0) {
-            const pending = queuedEntries.slice()
-            queuedEntries = []
-            let chimed = false
-            for (let i = 0; i < pending.length; i++) {
-                const entry = pending[i]
-                insertOrUpdateCard(entry)
-                if (!chimed && entry.kind !== "low") {
-                    playChime(entry.kind)
-                    chimed = true
-                }
-            }
+            drainQueue(true)
         }
     }
 
@@ -911,6 +950,7 @@ Scope {
                                     Text {
                                         Layout.fillWidth: true
                                         text: model.context
+                                        textFormat: Text.PlainText
                                         font.family: Theme.fontSans
                                         font.pixelSize: 11
                                         font.weight: cardWrap.toneText.length > 0 ? Font.Normal : Font.Medium
@@ -974,6 +1014,7 @@ Scope {
                                 Text {
                                     Layout.fillWidth: true
                                     text: model.summary
+                                    textFormat: Text.PlainText
                                     font.family: Theme.fontSans
                                     font.pixelSize: 13
                                     font.weight: Font.DemiBold
@@ -993,6 +1034,7 @@ Scope {
                                     Text {
                                         Layout.fillWidth: true
                                         text: model.detail
+                                        textFormat: Text.PlainText
                                         font.family: Theme.fontMono
                                         font.pixelSize: 11
                                         font.weight: Font.Medium
@@ -1034,7 +1076,8 @@ Scope {
                                 Text {
                                     Layout.fillWidth: true
                                     visible: !cardWrap.sticky && model.detail.length > 0
-                                    text: model.detail
+                                    text: cardWrap.isAgent ? model.detail : (model.detail || "").replace(/<img\b[^>]*>/gi, "")
+                                    textFormat: cardWrap.isAgent ? Text.PlainText : Text.StyledText
                                     font.family: Theme.fontSans
                                     font.pixelSize: 12
                                     color: Swarm.textSub
@@ -1069,6 +1112,7 @@ Scope {
                                                 id: actLbl
                                                 anchors.centerIn: parent
                                                 text: modelData.text || "Open"
+                                                textFormat: Text.PlainText
                                                 font.family: Theme.fontSans
                                                 font.pixelSize: 11
                                                 font.weight: Font.Medium

@@ -406,6 +406,41 @@ def detect_agent_in_window(
     return None
 
 
+BRAILLE_SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff]\s+")
+
+
+def _desc_has_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> bool:
+    if not kind:
+        return False
+    for _pid, comm, cmd, _cwd in descendants:
+        c_low = comm.lower()
+        cmd_low = cmd.lower()
+        if kind == "claude" and (c_low == "claude" or "/bin/claude" in cmd_low):
+            return True
+        if kind == "omp" and (c_low == "omp" or cmd_low == "omp" or cmd_low.startswith("omp ") or "/bin/omp" in cmd_low):
+            return True
+        if kind == "codex" and (c_low == "codex" or "/bin/codex" in cmd_low):
+            return True
+        if kind == "opencode" and (c_low == "opencode" or "/bin/opencode" in cmd_low):
+            return True
+        if kind == "agy" and (c_low in ("agy", "agy2") or "--hostname agy" in cmd_low or "/bin/agy" in cmd_low):
+            return True
+        if kind == "pi" and (c_low == "pi" or cmd_low.startswith("pi ")):
+            return True
+        if kind == "gemini" and (c_low == "gemini" or "/bin/gemini" in cmd_low):
+            return True
+    return False
+
+
+def _hook_pids(h: dict[str, Any]) -> set[int]:
+    pids = {int(x) for x in h.get("ancestors", []) if x}
+    if h.get("agent_pid"):
+        pids.add(int(h["agent_pid"]))
+    if h.get("pid"):
+        pids.add(int(h["pid"]))
+    return pids
+
+
 # Collectors
 
 def collect_terminal_agents(
@@ -414,11 +449,14 @@ def collect_terminal_agents(
     info: dict[int, tuple[str, str, str]],
     hooks: list[dict[str, Any]],
     now: float,
+    prev_map: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     agents: list[dict[str, Any]] = []
     t3_window: dict[str, Any] = {}
     herdr_window: dict[str, Any] = {}
+    herdr_prio = 0
     home = str(Path.home())
+    prev_lookup = prev_map or {}
 
     # Count Hyprland terminal windows per PID to detect single-instance terminals (e.g. Ghostty/Kitty)
     pid_window_counts: dict[int, int] = {}
@@ -428,6 +466,8 @@ def collect_terminal_agents(
         if wpid > 0 and any(tc in cls for tc in TERMINAL_CLASSES):
             pid_window_counts[wpid] = pid_window_counts.get(wpid, 0) + 1
 
+    # Pass 1: discover windows, detect agents, and defer shared-PID hook assignment until all siblings are known
+    pending_rows: list[dict[str, Any]] = []
     for c in clients:
         cls = (c.get("class") or "").lower()
         addr = c.get("address") or ""
@@ -438,50 +478,121 @@ def collect_terminal_agents(
         if "t3code" in cls or "t3-code" in cls:
             t3_window = {"address": addr, "workspace": ws, "title": title}
             continue
-        if "herdr" in cls or "herdr" in title.lower():
+        if "herdr" in cls and herdr_prio < 3:
             herdr_window = {"address": addr, "workspace": ws, "title": title}
+            herdr_prio = 3
 
         if not any(tc in cls for tc in TERMINAL_CLASSES):
             continue
 
         desc = get_descendants(win_pid, children, info)
-        if not herdr_window and any(
+        if herdr_prio < 2 and any(
             d[1].lower() == "herdr" or "/herdr" in d[2].lower() or d[2].lower().startswith("herdr ")
             for d in desc
         ):
             herdr_window = {"address": addr, "workspace": ws, "title": title}
+            herdr_prio = 2
+        elif herdr_prio < 1 and "herdr" in title.lower():
+            herdr_window = {"address": addr, "workspace": ws, "title": title}
+            herdr_prio = 1
 
         shared_pid = pid_window_counts.get(win_pid, 0) > 1
         # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
-        # to plain shell windows; rely on window title detection instead.
+        # to plain shell windows; rely on window title, prior known kind, or braille spinner + live descendant.
         det = detect_agent_in_window(title, [] if shared_pid else desc)
+        if not det and shared_pid and has_spinner(title):
+            prev_kind = str(prev_lookup.get(f"win:{addr}", {}).get("kind") or "")
+            if prev_kind and _desc_has_kind(desc, prev_kind):
+                det = (prev_kind, 0, "")
+            elif BRAILLE_SPINNER_START_RE.match((title or "").lstrip()) and _desc_has_kind(desc, "claude"):
+                det = ("claude", 0, "")
         if not det:
             continue
 
         kind, agent_pid, cwd = det
-        if shared_pid:
-            # Narrow hook matching to hooks whose cwd basename appears in this window title
-            norm_t = title.lower()
-            hook = None
-            for h in hooks:
-                if h.get("kind") != kind:
+        pid_set = {win_pid} | {d[0] for d in desc}
+        if agent_pid:
+            pid_set.add(agent_pid)
+        pending_rows.append(
+            {
+                "addr": addr,
+                "ws": ws,
+                "title": title,
+                "win_pid": win_pid,
+                "shared_pid": shared_pid,
+                "kind": kind,
+                "cwd": cwd,
+                "pid_set": pid_set,
+                "hook": None,
+            }
+        )
+
+    # Pass 2: assign hooks cleanly (shared-PID windows require same-terminal PID ancestry)
+    used_hooks: set[int] = set()
+    shared_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in pending_rows:
+        if not row["shared_pid"]:
+            row["hook"] = match_hook(hooks, row["kind"], row["pid_set"], row["cwd"])
+        else:
+            shared_groups.setdefault((row["win_pid"], row["kind"]), []).append(row)
+
+    for (win_pid, kind), group_rows in shared_groups.items():
+        pid_set = group_rows[0]["pid_set"]
+        eligible: list[tuple[int, dict[str, Any]]] = []
+        for idx, h in enumerate(hooks):
+            if idx in used_hooks:
+                continue
+            if h.get("kind") and h["kind"] != kind:
+                continue
+            hpids = _hook_pids(h)
+            if hpids and (hpids & pid_set):
+                eligible.append((idx, h))
+
+        # 2a. Match by cwd basename in window title first
+        unmatched_rows: list[dict[str, Any]] = []
+        for row in group_rows:
+            norm_t = row["title"].lower()
+            matched = None
+            for idx, h in eligible:
+                if idx in used_hooks:
                     continue
                 h_cwd = h.get("cwd") or ""
                 base = Path(h_cwd).name.lower() if h_cwd and h_cwd != home else ""
                 if base and base in norm_t:
-                    hook = h
-                    cwd = h_cwd
+                    matched = (idx, h)
                     break
-        else:
-            pid_set = {win_pid} | {d[0] for d in desc}
-            if agent_pid:
-                pid_set.add(agent_pid)
-            hook = match_hook(hooks, kind, pid_set, cwd)
+            if matched is not None:
+                used_hooks.add(matched[0])
+                row["hook"] = matched[1]
+                if matched[1].get("cwd"):
+                    row["cwd"] = matched[1]["cwd"]
+            else:
+                unmatched_rows.append(row)
+
+        # 2b. If exactly one unmatched window of this kind remains on win_pid, bind the newest eligible same-PID hook
+        if len(unmatched_rows) == 1:
+            for idx, h in eligible:
+                if idx in used_hooks:
+                    continue
+                used_hooks.add(idx)
+                unmatched_rows[0]["hook"] = h
+                if h.get("cwd"):
+                    unmatched_rows[0]["cwd"] = h["cwd"]
+                break
+
+    for row in pending_rows:
+        addr = row["addr"]
+        ws = row["ws"]
+        title = row["title"]
+        kind = row["kind"]
+        cwd = row["cwd"]
+        hook = row["hook"]
         spinning = has_spinner(title)
 
         status = "idle"
         detail = ""
         updated_at = now
+        event_ts = 0.0
 
         if hook:
             h_status = hook.get("status", "")
@@ -497,6 +608,7 @@ def collect_terminal_agents(
                     status = "waiting"
                     detail = h_msg or "Needs approval"
                     updated_at = h_ts
+                    event_ts = h_ts
             elif h_status == "working" and age < 1800:
                 # Claude sets '✳' in window title strictly when back at the idle prompt
                 if kind == "claude" and title.lstrip().startswith("✳") and age > 6:
@@ -510,9 +622,11 @@ def collect_terminal_agents(
                 status = "done"
                 detail = ""
                 updated_at = h_ts
+                event_ts = h_ts
 
         if spinning:
             status = "working"
+            event_ts = 0.0
             if not detail:
                 detail = "Working"
 
@@ -531,6 +645,7 @@ def collect_terminal_agents(
                 "address": addr,
                 "threadId": "",
                 "updatedAt": updated_at,
+                "eventTs": event_ts,
             }
         )
 
@@ -555,6 +670,28 @@ def _collect_t3_agents(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_subagents'"
             ).fetchone()
         )
+        has_outbox_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_effect_outbox'"
+            ).fetchone()
+        )
+        has_provider_threads_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_provider_threads'"
+            ).fetchone()
+        )
+        thread_cols = {
+            r[1]
+            for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_threads)").fetchall()
+        }
+        has_active_pt_col = has_provider_threads_tbl and ("active_provider_thread_id" in thread_cols)
+        sub_cols = (
+            {r[1] for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_subagents)").fetchall()}
+            if has_subagents_tbl
+            else set()
+        )
+        has_sub_delivery = "completion_delivery_state" in sub_cols
+        has_sub_updated = "updated_at" in sub_cols
         req_cols = {
             r[1]
             for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)").fetchall()
@@ -564,6 +701,10 @@ def _collect_t3_agents(
         req_kind_cmd_sql = "SUM(CASE WHEN req.kind = 'command' THEN 1 ELSE 0 END)" if has_req_kind else "COUNT(*)"
         req_kind_inp_sql = "SUM(CASE WHEN req.kind = 'user_input' THEN 1 ELSE 0 END)" if has_req_kind else "0"
         req_since_sql = "MIN(req.created_at)" if has_req_created else "NULL"
+
+        recent_120_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
+        sub_updated_expr = "COALESCE(s.updated_at, s.completed_at, '')" if has_sub_updated else "COALESCE(s.completed_at, '')"
+        sub_delivery_expr = "COALESCE(s.completion_delivery_state, '')" if has_sub_delivery else "''"
 
         subagents_union_sql = (
             """
@@ -579,6 +720,70 @@ def _collect_t3_agents(
             if has_subagents_tbl
             else ""
         )
+
+        waking_sub_cte = (
+            f"""
+            waking_subagents AS (
+              SELECT s.thread_id AS parent_id,
+                     SUM(CASE WHEN {sub_delivery_expr} IN ('pending', 'queued', 'claimed')
+                               AND ({sub_updated_expr} = '' OR {sub_updated_expr} >= '{recent_120_iso}')
+                              THEN 1 ELSE 0 END) AS waking_cnt,
+                     MAX(CASE WHEN s.status IN ('completed', 'failed')
+                               AND s.completed_at IS NOT NULL
+                               AND {sub_delivery_expr} NOT IN ('disposed', 'acknowledged')
+                              THEN s.completed_at ELSE NULL END) AS latest_sub_completed
+              FROM orchestration_v2_projection_subagents s
+              GROUP BY s.thread_id
+            ),
+            """
+            if has_subagents_tbl
+            else """
+            waking_subagents AS (
+              SELECT NULL AS parent_id, 0 AS waking_cnt, NULL AS latest_sub_completed WHERE 0
+            ),
+            """
+        )
+
+        pending_outbox_cte = (
+            """
+            pending_outbox_turns AS (
+              SELECT thread_id, COUNT(*) AS cnt
+              FROM orchestration_v2_effect_outbox
+              WHERE effect_type IN ('provider-turn.start', 'provider-turn.steer', 'provider-turn.restart')
+                AND status IN ('pending', 'queued', 'claimed', 'running')
+              GROUP BY thread_id
+            ),
+            """
+            if has_outbox_tbl
+            else """
+            pending_outbox_turns AS (
+              SELECT NULL AS thread_id, 0 AS cnt WHERE 0
+            ),
+            """
+        )
+
+        pending_bg_cte = (
+            """
+            pending_bg_tasks AS (
+              SELECT COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id) AS thread_id,
+                     SUM(COALESCE(json_array_length(pt.payload_json, '$.pendingBackgroundTasks'), 0)) AS bg_cnt
+              FROM orchestration_v2_projection_threads t2
+              JOIN orchestration_v2_projection_provider_threads pt
+                ON pt.provider_thread_id = t2.active_provider_thread_id
+               AND pt.thread_id = t2.thread_id
+              WHERE t2.deleted_at IS NULL AND t2.archived_at IS NULL
+                AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+              GROUP BY COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id)
+            ),
+            """
+            if has_active_pt_col
+            else """
+            pending_bg_tasks AS (
+              SELECT NULL AS thread_id, 0 AS bg_cnt WHERE 0
+            ),
+            """
+        )
+
         rows = conn.execute(
             f"""
             WITH active_run_threads AS (
@@ -591,13 +796,15 @@ def _collect_t3_agents(
                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             ),
             active_child_pairs AS (
-              SELECT json_extract(c.payload_json, '$.lineage.parentThreadId') AS parent_id,
+              SELECT COALESCE(json_extract(c.payload_json, '$.lineage.rootThreadId'),
+                              json_extract(c.payload_json, '$.lineage.parentThreadId')) AS parent_id,
                      c.thread_id AS child_id
               FROM active_run_threads art
               JOIN orchestration_v2_projection_threads c ON c.thread_id = art.thread_id
               WHERE c.deleted_at IS NULL AND c.archived_at IS NULL
                 AND json_extract(c.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                AND json_extract(c.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+                AND COALESCE(json_extract(c.payload_json, '$.lineage.rootThreadId'),
+                             json_extract(c.payload_json, '$.lineage.parentThreadId')) IS NOT NULL
               {subagents_union_sql}
             ),
             active_child_counts AS (
@@ -605,6 +812,9 @@ def _collect_t3_agents(
               FROM active_child_pairs
               GROUP BY parent_id
             ),
+            {waking_sub_cte}
+            {pending_outbox_cte}
+            {pending_bg_cte}
             pending_req_counts AS (
               SELECT COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) AS thread_id,
                      COUNT(*) AS cnt,
@@ -624,6 +834,12 @@ def _collect_t3_agents(
               SELECT thread_id FROM pending_req_counts
               UNION
               SELECT parent_id AS thread_id FROM active_child_counts
+              UNION
+              SELECT parent_id AS thread_id FROM waking_subagents WHERE waking_cnt > 0
+              UNION
+              SELECT thread_id FROM pending_outbox_turns
+              UNION
+              SELECT thread_id FROM pending_bg_tasks
               UNION
               -- Plus the 40 most recently updated top-level threads (for recent done + idle search)
               SELECT thread_id FROM (
@@ -657,12 +873,19 @@ def _collect_t3_agents(
               COALESCE(prc.input_cnt, 0) AS pending_input_reqs,
               prc.pending_since AS pending_since,
               COALESCE(acc.cnt, 0) AS active_children,
+              COALESCE(ws.waking_cnt, 0) AS waking_children,
+              ws.latest_sub_completed AS latest_sub_completed,
+              COALESCE(pot.cnt, 0) AS pending_outbox,
+              COALESCE(pbg.bg_cnt, 0) AS pending_bg,
               json_extract(t.payload_json, '$.settledAt') AS settled_at
             FROM candidate_ids cid
             JOIN orchestration_v2_projection_threads t ON t.thread_id = cid.thread_id
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
             LEFT JOIN pending_req_counts prc ON prc.thread_id = t.thread_id
             LEFT JOIN active_child_counts acc ON acc.parent_id = t.thread_id
+            LEFT JOIN waking_subagents ws ON ws.parent_id = t.thread_id
+            LEFT JOIN pending_outbox_turns pot ON pot.thread_id = t.thread_id
+            LEFT JOIN pending_bg_tasks pbg ON pbg.thread_id = t.thread_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
               AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
                    OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
@@ -685,6 +908,10 @@ def _collect_t3_agents(
         pending_cmd_reqs = int(r["pending_cmd_reqs"] or 0)
         pending_input_reqs = int(r["pending_input_reqs"] or 0)
         active_children = int(r["active_children"] or 0)
+        waking_children = int(r["waking_children"] or 0)
+        pending_outbox = int(r["pending_outbox"] or 0)
+        pending_bg = int(r["pending_bg"] or 0)
+        latest_sub_completed_ts = parse_iso(r["latest_sub_completed"])
         updated_ts = parse_iso(r["updated_at"])
         run_completed_ts = parse_iso(r["run_completed"])
         completed_ts = run_completed_ts or updated_ts
@@ -696,6 +923,17 @@ def _collect_t3_agents(
         status = ""
         detail = proj
         ref_ts = updated_ts
+        event_ts = 0.0
+
+        # A subagent finished after the parent's last completed run, or its completion is still being delivered
+        # to wake the parent; keep the parent in 'working' so it never flashes 'done' mid-handoff.
+        recent_sub_handoff = (
+            latest_sub_completed_ts > 0
+            and run_status == "completed"
+            and (not run_completed_ts or latest_sub_completed_ts > run_completed_ts + 0.01)
+            and -2.0 <= (now - latest_sub_completed_ts) < 30.0
+        )
+        sub_waking = (waking_children > 0) or (pending_outbox > 0) or recent_sub_handoff
 
         if pending_reqs > 0 or run_status == "waiting":
             status = "waiting"
@@ -710,6 +948,7 @@ def _collect_t3_agents(
             else:
                 detail = "Needs input"
             ref_ts = pending_since_ts or updated_ts
+            event_ts = ref_ts
         elif run_status in ("running", "starting", "preparing", "queued"):
             status = "working"
             if active_children > 0:
@@ -724,10 +963,22 @@ def _collect_t3_agents(
             sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = completed_ts or updated_ts
+        elif pending_bg > 0:
+            # Turn ended while reactively awaiting background commands, timers, or native tasks.
+            status = "working"
+            bg_lbl = f"waiting on {pending_bg} background task{'s' if pending_bg != 1 else ''}"
+            detail = f"{proj} · {bg_lbl}" if proj else bg_lbl
+            ref_ts = completed_ts or updated_ts
+        elif sub_waking:
+            status = "working"
+            sub_lbl = "waking after subagent"
+            detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
+            ref_ts = latest_sub_completed_ts or completed_ts or updated_ts
         elif run_status in ("error", "failed") and not settled and (now - (run_completed_ts or created_ts)) < 2 * 3600:
             status = "error"
             detail = f"{proj} · Run failed" if proj else "Run failed"
             ref_ts = run_completed_ts or created_ts
+            event_ts = ref_ts
         elif run_status == "completed" and not settled and (now - completed_ts) < done_window:
             # Do not let already-acked threads consume one of the 5 fresh ready slots
             already_acked = acked_map.get(aid, 0.0) >= completed_ts
@@ -741,10 +992,12 @@ def _collect_t3_agents(
                     status = "done"
                     detail = proj
                     ref_ts = completed_ts
+                    event_ts = completed_ts
             else:
                 status = "done"
                 detail = proj
                 ref_ts = completed_ts
+                event_ts = completed_ts
         else:
             # Keep recent completed/idle T3 threads in idle so Swarmbar search can jump to them
             if idle_t3_count >= 30:
@@ -767,6 +1020,7 @@ def _collect_t3_agents(
                 "address": t3_win.get("address", ""),
                 "threadId": r["thread_id"],
                 "updatedAt": ref_ts,
+                "eventTs": event_ts,
             }
         )
     return agents, True
@@ -846,14 +1100,17 @@ STATUS_ORDER = {"waiting": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
 
 
 def _collect_all_raw(
-    now: float, acked_map: dict[str, float], is_cold_start: bool
+    now: float,
+    acked_map: dict[str, float],
+    is_cold_start: bool,
+    prev_map: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, bool], str, str]:
     clients, active_addr, active_title, hypr_ok = get_hypr_clients()
     children, info = scan_proc_tree()
     live_pids = set(info.keys())
     hooks = load_hooks(now, live_pids=live_pids)
 
-    term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now)
+    term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now, prev_map=prev_map)
     t3_agents, t3_ok = _collect_t3_agents(special_wins["t3"], now, acked_map, is_cold_start=is_cold_start)
     herdr_agents, herdr_ok = _collect_herdr_agents(special_wins["herdr"], now)
 
@@ -884,9 +1141,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
     collected_at = time.time()
     pre_acked = load_acked(collected_at)
     is_cold_start = not STATE_FILE.exists()
+    pre_prev_map: dict[str, Any] = load_state().get("agents", {}) if not is_cold_start else {}
 
     # Collect external sources outside the state lock so I/O never blocks ack/focus
-    collected = _collect_all_raw(collected_at, pre_acked, is_cold_start)
+    try:
+        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start, pre_prev_map)
+    except TypeError:
+        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start)  # type: ignore[call-arg]
     if len(collected) == 4:
         by_source, source_ok, active_addr, active_title = collected
     else:
@@ -941,6 +1202,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
 
         new_map: dict[str, Any] = {}
         nudges: list[dict[str, Any]] = []
+        warm_state = bool(prev_map) and not stale_commit
 
         for a in raw_agents:
             aid = a["id"]
@@ -948,6 +1210,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             prev = prev_map.get(aid, {})
             prev_st = prev.get("status", "")
             status_since = float(prev.get("status_since", 0) or 0)
+            prev_event_ts = float(prev.get("event_ts", 0) or 0)
             last_nudged = float(prev.get("last_nudged", 0) or 0)
             renudge_count = int(prev.get("renudge_count", 0) or 0)
             acked_status = prev.get("acked_status", "")
@@ -969,15 +1232,38 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 st = "done"
                 a["status"] = "done"
 
+            # Real episode timestamp (T3 pending_since / completed_at / error_at, or hook ts); 0 for synthetic now
+            event_ts = float(a.get("eventTs", 0) or 0)
+            if event_ts <= 0 and a["source"] == "t3" and st in ("waiting", "done", "error") and a.get("updatedAt"):
+                event_ts = float(a["updatedAt"])
+
+            same_status_new_episode = (
+                bool(prev_st)
+                and st == prev_st
+                and st in ("waiting", "done", "error")
+                and event_ts > 0
+                and (
+                    (prev_event_ts > 0 and event_ts > prev_event_ts + 1.0)
+                    or (prev_event_ts == 0 and event_ts > max(status_since, acked_at) + 1.0)
+                )
+            )
+
             prev_status_since = status_since
-            if st != prev_st or not status_since:
-                if not prev_st and a.get("updatedAt"):
+            if st != prev_st or not status_since or same_status_new_episode:
+                if same_status_new_episode:
+                    status_since = max(event_ts, now)
+                    acked_status = ""
+                    acked_at = 0.0
+                    if acked_map.get(aid, 0.0) < status_since and aid in acked_map:
+                        del acked_map[aid]
+                        acked_dirty = True
+                elif not prev_st and a.get("updatedAt"):
                     status_since = float(a["updatedAt"])
                 else:
                     status_since = now
                 last_nudged = 0.0
                 renudge_count = 0
-                live_alert = bool(prev_st and st in ("waiting", "done")) or (st == "waiting")
+                live_alert = bool(prev_st and st in ("waiting", "done", "error")) or (st == "waiting")
                 if st != acked_status and acked_at < status_since:
                     acked_status = ""
                     acked_at = 0.0
@@ -1011,7 +1297,17 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             a["since"] = status_since
             a["age"] = fmt_age(now - status_since)
 
-            if emit_nudges and not stale_commit and prev_st:
+            fresh_unseen = (
+                (not prev_st)
+                and warm_state
+                and st in ("waiting", "error", "done")
+                and -2.0 <= (now - status_since) <= 30.0
+                and not is_acked
+            )
+            if fresh_unseen and st in ("waiting", "done", "error"):
+                live_alert = True
+
+            if emit_nudges and not stale_commit and (prev_st or fresh_unseen):
                 ws_tag = f"WS {a['workspace']}" if a.get("workspace") else a["source"].upper()
                 kind_names = {"t3": "T3 Code", "omp": "OMP", "pi": "Pi", "agy": "Agy", "claude": "Claude", "codex": "Codex", "herdr": "Herdr"}
                 kind_label = kind_names.get(a["kind"], a["kind"].capitalize())
@@ -1020,7 +1316,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     and prev_st == "idle"
                     and float(a.get("updatedAt", 0) or 0) > prev_status_since + 1.0
                 )
-                if st == "waiting" and prev_st != "waiting" and not viewing:
+                if st == "waiting" and (prev_st != "waiting" or same_status_new_episode or fresh_unseen) and not viewing:
                     nudges.append(
                         {
                             "appName": kind_label,
@@ -1032,7 +1328,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                         }
                     )
                     last_nudged = now
-                elif st == "error" and prev_st != "error" and not viewing:
+                elif st == "error" and (prev_st != "error" or same_status_new_episode or fresh_unseen) and not viewing:
                     nudges.append(
                         {
                             "appName": kind_label,
@@ -1046,7 +1342,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     last_nudged = now
                 elif (
                     st == "done"
-                    and (prev_st in ("working", "waiting") or fresh_idle_done)
+                    and (prev_st in ("working", "waiting") or fresh_idle_done or same_status_new_episode or fresh_unseen)
                     and not is_acked
                     and not viewing
                 ):
@@ -1085,8 +1381,10 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     renudge_count += 1
 
             new_map[aid] = {
+                "kind": a.get("kind", ""),
                 "status": st,
                 "status_since": status_since,
+                "event_ts": event_ts,
                 "last_nudged": last_nudged,
                 "renudge_count": renudge_count,
                 "acked_status": acked_status,
@@ -1177,7 +1475,7 @@ def cmd_waybar() -> None:
 def _dispatch_hypr_ok(cmd: list[str]) -> bool:
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1.5)
-        return r.returncode == 0 and "error" not in (r.stdout + r.stderr).lower()
+        return r.returncode == 0 and r.stdout.strip().lower().startswith("ok")
     except Exception:
         return False
 
@@ -1387,6 +1685,7 @@ def cmd_hook(event: str) -> None:
 SPAWN_SAFE_RE = re.compile(r"^[\w.:/@+=-]{1,200}$")
 SPAWN_PROJECT_ID_RE = re.compile(r"^[\w.:@+=-]{1,200}$")
 EFFORT_OPTION_IDS = ("effort", "reasoningEffort", "thought_level", "thinking")
+BUILTIN_PROVIDER_DRIVERS = ("claudeAgent", "codex", "antigravity", "opencode")
 DRIVER_LABELS = {
     "claudeAgent": "Claude",
     "codex": "Codex",
@@ -1595,6 +1894,11 @@ def build_spawn_meta() -> dict[str, Any]:
         disp = str(cfg.get("displayName") or "").strip() or DRIVER_LABELS.get(driver, inst_id)
         enabled_instances[inst_id] = {"driver": driver, "label": disp}
         driver_counts[driver] = driver_counts.get(driver, 0) + 1
+    # Built-in drivers exist by default in T3 Code unless explicitly disabled in providerInstances
+    for drv in BUILTIN_PROVIDER_DRIVERS:
+        if drv not in raw_instances:
+            enabled_instances[drv] = {"driver": drv, "label": DRIVER_LABELS.get(drv, drv)}
+            driver_counts[drv] = driver_counts.get(drv, 0) + 1
 
     hidden_by_provider: dict[str, set[str]] = {}
     prefs = settings.get("providerModelPreferences") if isinstance(settings.get("providerModelPreferences"), dict) else {}

@@ -419,6 +419,7 @@ ColumnLayout {
                         visible: composer.pickerKind !== "project"
                         Layout.fillWidth: true
                         text: composer.currentProject ? composer.currentProject.title : "Project"
+                        textFormat: Text.PlainText
                         elide: Text.ElideRight
                         font.family: Theme.fontSans
                         font.pixelSize: 11
@@ -502,6 +503,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                         text: composer.currentModel ? composer.currentModel.label : "Model"
+                        textFormat: Text.PlainText
                         font.family: Theme.fontSans
                         font.pixelSize: 11
                         font.weight: Font.Medium
@@ -513,6 +515,7 @@ ColumnLayout {
                         Layout.maximumWidth: 96
                         elide: Text.ElideRight
                         text: composer.currentModel ? composer.currentModel.instance : ""
+                        textFormat: Text.PlainText
                         font.family: Theme.fontMono
                         font.pixelSize: 10
                         color: (composer.currentModel && composer.currentModel.ambiguous) ? Swarm.textSub : Swarm.textFaint
@@ -669,6 +672,7 @@ ColumnLayout {
                             text: composer.pickerKind === "project"
                                 ? modelData.title
                                 : (modelData.sub && modelData.sub.length > 0 ? (modelData.label + "  " + modelData.sub) : modelData.label)
+                            textFormat: Text.PlainText
                             font.family: Theme.fontSans
                             font.pixelSize: 12
                             font.weight: isCurrent ? Font.DemiBold : Font.Normal
@@ -687,6 +691,7 @@ ColumnLayout {
                             elide: Text.ElideLeft
                             Layout.maximumWidth: 150
                             text: composer.pickerKind === "project" ? (modelData.path || "") : (modelData.instance || "")
+                            textFormat: Text.PlainText
                             font.family: Theme.fontMono
                             font.pixelSize: 10
                             color: composer.pickerKind === "model" && modelData.ambiguous ? Swarm.textSub : Swarm.textFaint
@@ -742,6 +747,7 @@ ColumnLayout {
                     : (!composer.serverUp
                         ? "T3 Code is not running"
                         : (parent.parent.noModels ? "No enabled models found in T3 Code" : composer.errorText))
+                textFormat: Text.PlainText
                 font.family: Theme.fontSans
                 font.pixelSize: 11
                 font.weight: Font.Medium
