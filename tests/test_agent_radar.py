@@ -78,6 +78,7 @@ class FakeTerminal:
     def __init__(self, root: Path, folders: list[str], topics: dict[str, str] | None = None,
                  cwds: dict[str, str] | None = None) -> None:
         self.root, self.clock, self.glyph, self.topics = root, [time.time()], {}, topics or {}
+        self.active = "0xZ"  # address of the window the user is looking at
         cwds = cwds or {}
         self.children: dict[int, list[int]] = {100: []}
         self.info: dict[int, tuple[str, str, str]] = {}
@@ -104,7 +105,7 @@ class FakeTerminal:
                 self.stack.enter_context(mock.patch.object(ar.time, "time", lambda: self.clock[0]))
             else:
                 self.stack.enter_context(mock.patch.object(ar, target, value))
-        self.stack.enter_context(mock.patch.object(ar, "get_hypr_clients", lambda: (self.clients(), "0xZ", "other", True)))
+        self.stack.enter_context(mock.patch.object(ar, "get_hypr_clients", lambda: (self.clients(), self.active, "other", True)))
         self.stack.enter_context(mock.patch.object(ar, "scan_proc_tree", lambda: (self.children, self.info)))
         self.stack.enter_context(mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)))
         return self
@@ -3343,6 +3344,86 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
         res = subprocess.run(["node", "-e", script, str(root / "AgentsOverlay.qml")], capture_output=True, text=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout), {"afterJump": [], "afterFailed": [], "afterAck": ["t3:A"]})
+
+    def test_round27_a_topic_that_names_another_folder_does_not_take_a_blocked_prompt(self) -> None:
+        topics = {"alpha": "Update docs for v2", "docs": "Refactor parser"}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "docs"], topics) as t:
+            t.glyph.update(alpha="\u2733", docs="\u2733")
+            t.active = "0x0"  # the user is looking at alpha's window
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.hook("docs", "userpromptsubmit")
+            t.glyph["docs"] = "\u2802"
+            t.tick(3.5)
+            t.poll()
+            t.hook("docs", "permissionrequest", tool_name="Bash", tool_input={"command": "make"})
+            t.glyph["docs"] = "\u2733"
+            kinds: list[str] = []
+            for _ in range(4):
+                t.tick(3.5)
+                snap = t.poll()
+                kinds += [n["kind"] for n in snap["nudges"]]
+            self.assertEqual(kinds, ["critical"], kinds)
+            waiting = [a for a in snap["agents"] if a["rawStatus"] == "waiting"]
+            self.assertEqual(len(waiting), 1, snap["agents"])
+            self.assertFalse(waiting[0]["acked"], waiting)  # looking at the wrong window is not looking at the prompt
+            self.assertNotIn("done", [a["rawStatus"] for a in snap["agents"]], snap["agents"])
+
+    def test_round27_a_topic_that_names_a_folder_does_not_report_that_sessions_work_as_done(self) -> None:
+        topics = {"alpha": "Update docs for v2", "docs": "Refactor parser"}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "docs"], topics) as t:
+            t.glyph.update(alpha="\u2733", docs="\u2733")
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.hook("docs", "userpromptsubmit")
+            t.glyph["docs"] = "\u2802"
+            kinds: list[str] = []
+            for n in range(6):
+                t.tick(3.5)
+                if n == 2:
+                    t.hook("docs", "posttooluse", tool_name="Read")
+                snap = t.poll()
+                kinds += [x["kind"] for x in snap["nudges"]]
+            self.assertEqual(kinds, [], kinds)
+            t.hook("docs", "stop")
+            t.glyph["docs"] = "\u2733"
+            t.tick(1)
+            snap = t.poll()
+            self.assertEqual([n["kind"] for n in snap["nudges"]], ["ai"])
+            self.assertEqual(sum(a["rawStatus"] == "done" for a in snap["agents"]), 1, snap["agents"])
+
+    def test_round27_a_finish_just_after_a_poll_is_not_swallowed_by_an_older_one(self) -> None:
+        folders = ["alpha", "bravo", "vesper"]
+        topics = {"alpha": "Topic one", "bravo": "Topic two", "vesper": "Topic three"}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), folders, topics) as t:
+            for f in folders:
+                t.hook(f, "userpromptsubmit")
+            t.tick(3.5)
+            t.poll()
+            t.hook("alpha", "stop")
+            t.glyph["alpha"] = "\u2733"
+            t.tick(3.5)
+            self.assertEqual([n["kind"] for n in t.poll()["nudges"]], ["ai"])  # alpha, announced once
+            t.tick(0.2)
+            t.hook("bravo", "permissionrequest", tool_name="Bash", tool_input={"command": "make"})
+            t.glyph["bravo"] = "\u2733"
+            t.tick(0.5)
+            t.hook("vesper", "stop")
+            t.glyph["vesper"] = "\u2733"
+            t.tick(2.8)
+            nudges: list[tuple[str, str]] = []
+            for _ in range(5):
+                snap = t.poll()
+                nudges += [(n["kind"], n["agentId"]) for n in snap["nudges"]]
+                t.tick(3.5)
+            vesper = {"win:0x2", "hook:claude:106"}  # its window row or its own hook row
+            self.assertEqual(sorted(k for k, _ in nudges), ["ai", "critical"], nudges)
+            self.assertIn(next(a for k, a in nudges if k == "ai"), vesper, nudges)  # not alpha again
+            ids = [a["id"] for a in snap["agents"] if a["rawStatus"] == "done"]
+            self.assertNotIn("hook:claude:102", ids)  # alpha's finish keeps the one row its window gave it
+            self.assertTrue(vesper & set(ids), ids)
 
 
 if __name__ == "__main__":

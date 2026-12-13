@@ -662,6 +662,25 @@ def _title_matches_cwd_base(title: str, base: str) -> bool:
     return bool(re.search(rf"(?:^|[/~]){re.escape(b)}(?:$|[/\s])", norm_t))
 
 
+def _title_is_folder(title: str, base: str) -> bool:
+    """The title IS the folder (a shell's cwd, "~/work/swarmbar", "pi - swarmbar"), not a topic that mentions it.
+
+    A topic such as "Update docs for v2" names the folder `docs` as a plain word and says nothing about
+    which session owns the window, so it must not bind a hook to it."""
+    if not base:
+        return False
+    t = re.sub(r"^[^\w/~]+", "", (title or "").strip().lower())
+    b = re.escape(base.strip().lower())
+    if not t or not b:
+        return False
+    return bool(
+        re.fullmatch(rf"{b}", t)
+        or re.search(rf"(?:^|[/~]){b}(?:$|[/\s])", t)
+        or re.match(rf"{b}\s*[-:|·]", t)
+        or re.search(rf"[-:|·]\s*{b}$", t)
+    )
+
+
 def detect_agent_in_window(
     title: str,
     descendants: list[tuple[int, str, str, str]],
@@ -1113,7 +1132,7 @@ def collect_terminal_agents(
                         w for w in wins
                         if w["addr"] not in claimed_addrs
                         and (w["addr"] in spinner_addrs) == spinners
-                        and _title_matches_cwd_base(w["title"], base)
+                        and _title_is_folder(w["title"], base)
                     ]
                     matched_win = matching[0] if len(matching) == 1 else None
                     if matched_win is not None:
@@ -1303,7 +1322,7 @@ def collect_terminal_agents(
             for idx, h in eligible:
                 h_cwd = h.get("cwd") or ""
                 base = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                if idx in used_hooks or not base or not _title_matches_cwd_base(row["title"], base):
+                if idx in used_hooks or not base or not _title_is_folder(row["title"], base):
                     continue
                 # Two live sessions in one folder cannot be told apart by it, and a spinner never belongs to a
                 # session that has finished or failed
@@ -1323,9 +1342,37 @@ def collect_terminal_agents(
             else:
                 unmatched_rows.append(row)
 
+        unambiguous_count = len(outer_kind_pids) <= len(group_rows)
+        # 2a2. A spinning window belongs to a busy session. When busy hooks account for every spinning window and
+        #      exactly one session and one idle window are left, they belong together, whatever the topic says.
+        if unambiguous_count:
+            free = [(idx, h) for idx, h in eligible if idx not in used_hooks]
+            idle_rows = [r for r in unmatched_rows if not has_spinner(r["title"])]
+            spinning_rows = [r for r in unmatched_rows if has_spinner(r["title"])]
+            busy_free = [(idx, h) for idx, h in free if _is_busy_hook(h, now)]
+            rest = [(idx, h) for idx, h in free if not _is_busy_hook(h, now)]
+            # An idle title that names a busy session may be that session's own, so it is left alone
+            names_busy = bool(idle_rows) and any(
+                _title_matches_cwd_base(idle_rows[0]["title"], Path(h.get("cwd") or "").name) for _i, h in busy_free
+            )
+            # Only when a spinning title points at the waiting session's own folder (so it contradicts the busy
+            # sessions); with no such hint the window stays unnamed rather than guessed
+            hinted = len(rest) == 1 and any(
+                _title_matches_cwd_base(r["title"], Path(rest[0][1].get("cwd") or "").name) for r in spinning_rows
+            )
+            if (
+                len(idle_rows) == 1 and spinning_rows and len(busy_free) == len(spinning_rows) and len(rest) == 1
+                and not names_busy and hinted
+            ):
+                idx, h = rest[0]
+                used_hooks.add(idx)
+                idle_rows[0]["hook"] = h
+                if h.get("cwd"):
+                    idle_rows[0]["cwd"] = h["cwd"]
+                unmatched_rows = [r for r in unmatched_rows if r is not idle_rows[0]]
+
         # 2b. Only bind the newest unmatched hook to a single remaining window when no extra untitled
         #     interactive processes of this kind exist on the same terminal PID.
-        unambiguous_count = len(outer_kind_pids) <= len(group_rows)
         if len(unmatched_rows) == 1 and unambiguous_count:
             for idx, h in eligible:
                 if idx in used_hooks:
@@ -1378,13 +1425,15 @@ def collect_terminal_agents(
                 shown_since.append(float(rec["acked_at"]))
         shown_since.sort()
         shown_idx: set[int] = set()
-        for idx, h in eligible:  # newest hook first
-            if h.get("status") == "done":
-                for pos, since in enumerate(shown_since):
-                    if since >= float(h.get("ts", 0)) - 1.0:
-                        shown_idx.add(idx)
-                        del shown_since[pos]
-                        break
+        done_hooks = [(idx, float(h.get("ts", 0))) for idx, h in eligible if h.get("status") == "done" and idx not in used_hooks]
+        for since in shown_since:
+            # The row was listed when it was polled, so the finish it showed is the newest one before that; one
+            # up to 1 s after it only counts when nothing older is left (a title can change before its hook)
+            before = [(ts, idx) for idx, ts in done_hooks if idx not in shown_idx and ts <= since]
+            after = [(ts, idx) for idx, ts in done_hooks if idx not in shown_idx and since < ts <= since + 1.0]
+            pick = max(before) if before else (min(after) if after else None)
+            if pick:
+                shown_idx.add(pick[1])
         unbound_done = (
             []
             if all_spinning
