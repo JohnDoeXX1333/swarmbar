@@ -2661,6 +2661,117 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
         self.assertNotIn("done", [a["status"] for a in after["agents"]])
         self.assertEqual(after["nudges"], [])
 
+    def test_round21_api_error_is_announced_as_failed_not_done(self) -> None:
+        hooks_json = Path(__file__).resolve().parent.parent / "claude" / "hooks.json"
+        self.assertIn("hook stopfailure", json.dumps(json.loads(hooks_json.read_text())["hooks"].get("StopFailure", [])).lower())
+        for titles in (["Fix login bug"], ["Fix login bug", "Review PR"]):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                clients = [{"class": "com.mitchellh.ghostty", "address": f"0x{n}", "workspace": {"id": 1}, "pid": 100,
+                            "title": ("⠂ " if n == 0 else "✳ ") + t} for n, t in enumerate(titles)]
+                children = {100: [101 + 2 * n for n in range(len(titles))]}
+                info = {}
+                for n in range(len(titles)):
+                    children[101 + 2 * n] = [102 + 2 * n]
+                    info[101 + 2 * n] = ("zsh", "zsh", f"/home/u/app{n}")
+                    info[102 + 2 * n] = ("claude", "claude", f"/home/u/app{n}")
+                paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                         "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                         "ACKED_FILE": root / "p" / "acked.json", "T3_DB": root / "none.sqlite"}
+
+                def fire(ev: str, **payload) -> None:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps({"session_id": "s", "cwd": "/home/u/app0", **payload})
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+
+                with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                        mock.patch.object(ar, "get_hypr_clients", lambda: (clients, "0xZ", "other", True)), \
+                        mock.patch.object(ar, "scan_proc_tree", lambda: (children, info)), \
+                        mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                    fire("userpromptsubmit")
+                    record = root / "hooks" / "s.json"
+                    data = json.loads(record.read_text())
+                    data.update(agent_pid=102, ancestors=[101, 100])
+                    record.write_text(json.dumps(data))
+                    ar.build_snapshot(emit_nudges=True)
+                    fire("stopfailure", agent_id="a1", error="server_error")  # a subagent's failure is not the session's
+                    self.assertEqual(json.loads(record.read_text())["status"], "working")
+                    fire("stopfailure", error="rate_limit", last_assistant_message="API Error: Request rejected (429)")
+                    fire("notification", notification_type="idle_prompt", message="Claude is waiting for your input")
+                    self.assertEqual(json.loads(record.read_text())["status"], "error")
+                    data = json.loads(record.read_text())
+                    data.update(agent_pid=102, ancestors=[101, 100])
+                    record.write_text(json.dumps(data))
+                    clients[0]["title"] = "✳ " + titles[0]
+                    after = ar.build_snapshot(emit_nudges=True)
+            self.assertNotIn("done", [a["status"] for a in after["agents"]], titles)
+            if len(titles) == 1:
+                self.assertEqual([(a["status"], a["detail"]) for a in after["agents"]],
+                                 [("error", "API Error: Request rejected (429)")])
+                self.assertEqual([n["kind"] for n in after["nudges"]], ["error"])
+
+    def test_round21_blocked_session_keeps_its_id_when_the_window_guess_changes(self) -> None:
+        clients = [{"class": "com.mitchellh.ghostty", "address": a, "workspace": {"id": 1}, "pid": 100, "title": t}
+                   for a, t in (("0xA", "\u2733 Fix login bug"), ("0xB", "zsh"))]
+        one = ({100: [101, 103], 101: [6001]},
+               {101: ("zsh", "zsh", "/w/alpha"), 103: ("zsh", "zsh", "/w/beta"), 6001: ("claude", "claude", "/w/alpha")})
+        two = ({**one[0], 103: [6002]}, {**one[1], 6002: ("claude", "claude", "/w/beta")})
+        tree = [one]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                     "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                     "ACKED_FILE": root / "p" / "acked.json", "T3_DB": root / "none.sqlite"}
+
+            def fire(ev: str, **payload) -> None:
+                fake_in = mock.Mock()
+                fake_in.isatty.return_value = False
+                fake_in.read.return_value = json.dumps({"session_id": "s", "cwd": "/w/alpha", **payload})
+                with mock.patch.object(ar.sys, "stdin", fake_in):
+                    ar.cmd_hook(ev)
+                record = root / "hooks" / "s.json"
+                data = json.loads(record.read_text())
+                data.update(agent_pid=6001, ancestors=[101, 100])
+                record.write_text(json.dumps(data))
+
+            def poll() -> tuple:
+                snap = ar.build_snapshot(emit_nudges=True)
+                blocked = [a["id"] for a in snap["agents"] if a["status"] == "waiting"]
+                return blocked, [(n["kind"], n["agentId"]) for n in snap["nudges"]], snap
+
+            with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                    mock.patch.object(ar, "get_hypr_clients", lambda: (clients, "0xZ", "other", True)), \
+                    mock.patch.object(ar, "scan_proc_tree", lambda: tree[0]), \
+                    mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                ar.build_snapshot(emit_nudges=True)
+                fire("userpromptsubmit")
+                poll()
+                fire("notification", notification_type="permission_prompt", message="Claude needs your permission")
+                blocked, nudges, _ = poll()
+                self.assertEqual((blocked, nudges), (["win:0xA"], [("critical", "win:0xA")]))
+
+                tree[0] = two  # a second Claude starts, so the blocked one can no longer be tied to a window
+                blocked, nudges, snap = poll()
+                self.assertEqual((blocked, nudges), (["win:0xA"], []))
+                self.assertEqual(len({a["id"] for a in snap["agents"]}), len(snap["agents"]))
+
+                ar.cmd_ack("win:0xA")
+                tree[0] = one  # and the guess flips back
+                _, nudges, snap = poll()
+                self.assertEqual(nudges, [])
+                self.assertEqual([a["acked"] for a in snap["agents"] if a["id"] == "win:0xA"], [True])
+
+                # A session first listed without a window keeps that id too, and still reports its finish
+                (root / "state.json").unlink()
+                tree[0] = two
+                blocked, _, _ = poll()
+                self.assertEqual(blocked, ["hook:claude:6001"])
+                tree[0] = one
+                blocked, _, _ = poll()
+                self.assertEqual(blocked, ["hook:claude:6001"])
+
 
 if __name__ == "__main__":
     unittest.main()

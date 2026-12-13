@@ -788,6 +788,34 @@ def _hook_pids(h: dict[str, Any]) -> set[int]:
 
 # Collectors
 
+def _session_key(kind: str, h: dict[str, Any]) -> str:
+    pid = int(h.get("agent_pid") or h.get("pid") or 0)
+    return f"{kind}:{pid}" if pid else ""
+
+
+def _keep_session_ids(agents: list[dict[str, Any]], prev_lookup: dict[str, Any]) -> None:
+    """A session keeps the id it was first listed under, however the guess at its window changes,
+    so its sticky card and ack stay with it. A row whose id is held that way gets a suffix."""
+    held = {rec["session"]: aid for aid, rec in prev_lookup.items() if rec.get("session")}
+    pinned: dict[str, dict[str, Any]] = {}
+    for a in agents:
+        aid = held.get(a.get("sessionKey") or "")
+        if aid:
+            pinned.setdefault(aid, a)
+    keepers = {id(a) for a in pinned.values()}
+    taken = set(pinned)
+    for a in agents:
+        if id(a) not in keepers:
+            aid, n = a["id"], 1
+            while aid in taken:
+                n += 1
+                aid = f"{a['id']}~{n}"
+            a["id"] = aid
+            taken.add(aid)
+    for aid, a in pinned.items():
+        a["id"] = aid
+
+
 def _unbound_hook_row(kind: str, h: dict[str, Any], anchor: dict[str, Any], home: str, idx: int = 0) -> dict[str, Any]:
     """Row for a waiting or finished session that no window can be named for."""
     h_ts = float(h.get("ts", 0))
@@ -808,6 +836,8 @@ def _unbound_hook_row(kind: str, h: dict[str, Any], anchor: dict[str, Any], home
         "threadId": "",
         "updatedAt": h_ts,
         "eventTs": h_ts,
+        "sessionKey": _session_key(kind, h),
+        "unbound": True,
     }
 
 
@@ -837,6 +867,7 @@ def collect_terminal_agents(
     herdr_prio = 0
     home = str(Path.home())
     prev_lookup = prev_map or {}
+    unbound_before = {rec["session"] for rec in prev_lookup.values() if rec.get("unbound") and rec.get("session")}
 
     # Count Hyprland terminal windows per PID to detect single-instance terminals (e.g. Ghostty/Kitty)
     pid_window_counts: dict[int, int] = {}
@@ -1316,6 +1347,7 @@ def collect_terminal_agents(
                     )
                     or not unambiguous_count
                     or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
+                    or _session_key(kind, h) in unbound_before
                 )
             ]
         )
@@ -1341,9 +1373,14 @@ def collect_terminal_agents(
     for win_pid in shared_windows_by_pid:
         rows = [r for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == "claude"]
         term_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == "claude"}
-        # The interrupted session may be in a window no hook could be named for, which must not report it done
+        # An interrupted or failed session may be in a window no hook could be named for, which must not
+        # report it done
         if any(
-            h.get("interrupted") and now - float(h.get("interrupted_at", 0)) < 15 and int(h.get("agent_pid") or 0) in term_pids
+            int(h.get("agent_pid") or 0) in term_pids
+            and (
+                (h.get("interrupted") and now - float(h.get("interrupted_at", 0)) < 15)
+                or (h.get("status") == "error" and now - float(h.get("ts", 0)) < 15)
+            )
             for h in hooks
         ):
             for row in rows:
@@ -1427,6 +1464,11 @@ def collect_terminal_agents(
                     status = "working"
                     detail = h_msg
                     updated_at = h_ts
+            elif h_status == "error" and age < 2 * 3600:
+                status = "error"
+                detail = h_msg or "Run failed"
+                updated_at = h_ts
+                event_ts = h_ts
             elif h_status == "done" and age < DONE_RECENT_WINDOW_SEC:
                 status = "done"
                 detail = ""
@@ -1467,12 +1509,14 @@ def collect_terminal_agents(
                 "threadId": "",
                 "updatedAt": updated_at,
                 "eventTs": event_ts,
+                "sessionKey": _session_key(kind, hook) if hook else "",
                 # Work the user cancelled with Esc or "No" is not something to announce as done
                 "suppressIdleDone": bool(row.get("suppress_idle_done") or is_ambig or (hook or {}).get("interrupted")),
             }
         )
 
     agents.extend(unbound_waiting_agents)
+    _keep_session_ids(agents, prev_lookup)
     return agents, {"t3": t3_window, "herdr": herdr_window}
 
 
@@ -2591,6 +2635,8 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             new_map[aid] = {
                 "kind": a.get("kind", ""),
                 "agentPid": int(a.get("agentPid") or 0),
+                "session": a.get("sessionKey", ""),
+                "unbound": bool(a.get("unbound")),
                 "status": st,
                 "status_since": status_since,
                 "event_ts": event_ts,
@@ -2868,6 +2914,11 @@ def cmd_hook(event: str) -> None:
     elif ev in ("stop", "done", "finished"):
         status = "done"
         message = ""
+    elif ev == "stopfailure":  # sent instead of Stop when the turn dies on an API error
+        if is_subagent_hook:
+            return
+        status = "error"
+        message = str(payload.get("last_assistant_message") or payload.get("error") or "Run failed")
 
     ancestors: list[int] = []
     agent_pid = 0
@@ -2928,20 +2979,20 @@ def cmd_hook(event: str) -> None:
                         if ev == "notification" and status == "waiting" and prev.get("from_request"):
                             return
                         # The main turn ending or idling leaves a background subagent's prompt open
-                        if subagent_asked and not is_subagent_hook and (ev == "stop" or status == "idle"):
+                        if subagent_asked and not is_subagent_hook and (ev in ("stop", "stopfailure") or status == "idle"):
                             return
-                    # Preserve an unread 'done' record when Claude fires its 60s idle_prompt reminder
+                    # Preserve an unread 'done' or 'error' record when Claude fires its 60s idle_prompt reminder
                     if (
                         ev in ("notification", "waiting", "permission")
                         and status == "idle"
-                        and prev.get("status") == "done"
+                        and prev.get("status") in ("done", "error")
                         and (now_ts - float(prev.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
                     ):
                         return
                     # Guard against PostToolUse overwriting finished/idle sessions (subagents) or unrelated pending prompts
                     if ev == "posttooluse":
                         prev_st = prev.get("status")
-                        if is_subagent_hook and prev_st in ("done", "idle"):
+                        if is_subagent_hook and prev_st in ("done", "idle", "error"):
                             return
                         if prev_st == "waiting":
                             prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()

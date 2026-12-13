@@ -65,6 +65,17 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/agent-radar.py\" hook stopfailure",
+            "timeout": 3
+          }
+        ]
+      }
     ]
   }
 }
