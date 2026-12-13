@@ -325,30 +325,58 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
     return out
 
 
+def _hook_belongs_to_terminal(h: dict[str, Any], win_pid: int, terminal_pids: set[int] | None) -> bool:
+    if not win_pid or not terminal_pids:
+        return True
+    for anc in h.get("ancestors", []):
+        try:
+            apid = int(anc)
+        except Exception:
+            continue
+        if apid in terminal_pids:
+            return apid == win_pid
+    return True
+
+
 def match_hook(
     hooks: list[dict[str, Any]],
     kind: str,
     pids: set[int],
     cwd: str,
+    win_pid: int = 0,
+    terminal_pids: set[int] | None = None,
 ) -> dict[str, Any] | None:
-    # 1. Exact PID / ancestor PID match
+    # 1. Exact agent_pid match first (prevents nested terminals or child claude -p from hijacking outer windows)
     for h in hooks:
         if h.get("kind") and h["kind"] != kind:
             continue
-        h_pids = set(int(x) for x in h.get("ancestors", []) if x)
+        if not _hook_belongs_to_terminal(h, win_pid, terminal_pids):
+            continue
+        apid = int(h.get("agent_pid") or 0)
+        if apid and apid in pids:
+            return h
+    # 2. Ancestor / ppid fallback only for hooks without an agent_pid (respecting nearest terminal-PID owner)
+    for h in hooks:
+        if h.get("kind") and h["kind"] != kind:
+            continue
         if h.get("agent_pid"):
-            h_pids.add(int(h["agent_pid"]))
+            continue
+        if not _hook_belongs_to_terminal(h, win_pid, terminal_pids):
+            continue
+        h_pids = {int(x) for x in h.get("ancestors", []) if x}
         if h.get("pid"):
             h_pids.add(int(h["pid"]))
         if h_pids and (h_pids & pids):
             return h
-    # 2. CWD fallback only for hooks without an agent_pid (never hijack another live Claude PID)
+    # 3. CWD fallback only for hooks without an agent_pid
     home = str(Path.home())
     if cwd and cwd != home:
         for h in hooks:
             if h.get("kind") and h["kind"] != kind:
                 continue
             if h.get("agent_pid"):
+                continue
+            if not _hook_belongs_to_terminal(h, win_pid, terminal_pids):
                 continue
             if h.get("cwd") == cwd:
                 return h
@@ -541,7 +569,9 @@ def collect_terminal_agents(
     shared_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for row in pending_rows:
         if not row["shared_pid"]:
-            row["hook"] = match_hook(hooks, row["kind"], row["pid_set"], row["cwd"])
+            row["hook"] = match_hook(
+                hooks, row["kind"], row["pid_set"], row["cwd"], win_pid=row["win_pid"], terminal_pids=terminal_pids
+            )
         else:
             shared_groups.setdefault((row["win_pid"], row["kind"]), []).append(row)
 
@@ -552,6 +582,8 @@ def collect_terminal_agents(
             if idx in used_hooks:
                 continue
             if h.get("kind") and h["kind"] != kind:
+                continue
+            if not _hook_belongs_to_terminal(h, win_pid, terminal_pids):
                 continue
             hpids = _hook_pids(h)
             if hpids and (hpids & pid_set):
@@ -620,6 +652,7 @@ def collect_terminal_agents(
                             "detail": h_msg,
                             "workspace": anchor["ws"],
                             "address": anchor["addr"],
+                            "ambiguousAddress": True,
                             "threadId": "",
                             "updatedAt": h_ts,
                             "eventTs": h_ts,
@@ -1176,7 +1209,8 @@ def _collect_t3_agents(
                 # Use the task's own timestamp when available; never fall back to volatile thread updated_at as eventTs
                 ref_ts = user_action_since_ts or updated_ts
                 event_ts = user_action_since_ts
-                episode_key = f"bg_ua:{user_action_ids}" if user_action_ids else ""
+                sorted_ua_ids = sorted({x.strip() for x in user_action_ids.split(",") if x.strip()})
+                episode_key = f"bg_ua:{','.join(sorted_ua_ids)}" if sorted_ua_ids else ""
         elif run_status in ("running", "starting", "preparing", "queued", "waiting"):
             status = "working"
             if active_children > 0:
@@ -1185,6 +1219,20 @@ def _collect_t3_agents(
             else:
                 detail = proj or r["default_provider"] or ""
             ref_ts = created_ts
+        elif run_status in ("error", "failed"):
+            # Never park a failed run as waiting on background work / PR watches
+            if not settled and (now - (run_completed_ts or created_ts)) < 2 * 3600:
+                status = "error"
+                detail = f"{proj} · Run failed" if proj else "Run failed"
+                ref_ts = run_completed_ts or created_ts
+                event_ts = ref_ts
+            else:
+                if idle_t3_count >= 30:
+                    continue
+                idle_t3_count += 1
+                status = "idle"
+                detail = proj
+                ref_ts = run_completed_ts or created_ts or updated_ts
         elif active_children > 0:
             # Parent turn ended while waiting on live delegated children, so it is still active.
             status = "working"
@@ -1202,11 +1250,6 @@ def _collect_t3_agents(
             sub_lbl = "waking after subagent"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = latest_sub_completed_ts or completed_ts or updated_ts
-        elif run_status in ("error", "failed") and not settled and (now - (run_completed_ts or created_ts)) < 2 * 3600:
-            status = "error"
-            detail = f"{proj} · Run failed" if proj else "Run failed"
-            ref_ts = run_completed_ts or created_ts
-            event_ts = ref_ts
         elif run_status == "completed" and not settled and completed_ts > min_done_ts:
             # Do not let already-acked threads consume one of the 5 fresh ready slots
             already_acked = acked_map.get(aid, 0.0) >= completed_ts
@@ -1473,6 +1516,15 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             if not has_explicit_event_ts and a["source"] == "t3" and st in ("waiting", "done", "error") and a.get("updatedAt"):
                 event_ts = float(a["updatedAt"])
             episode_key = str(a.get("episodeKey", "") or "")
+            episode_key_changed = False
+            if episode_key and prev_episode_key and episode_key != prev_episode_key:
+                if episode_key.startswith("bg_ua:") and prev_episode_key.startswith("bg_ua:"):
+                    new_ua = {x for x in episode_key[6:].split(",") if x}
+                    old_ua = {x for x in prev_episode_key[6:].split(",") if x}
+                    # Resolving one of several tasks shrinks the set; only a newly added task ID is a new episode
+                    episode_key_changed = bool(new_ua - old_ua)
+                else:
+                    episode_key_changed = True
 
             same_status_new_episode = (
                 bool(prev_st)
@@ -1486,7 +1538,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                             or (prev_event_ts == 0 and event_ts > max(status_since, acked_at) + 1.0)
                         )
                     )
-                    or (bool(episode_key) and bool(prev_episode_key) and episode_key != prev_episode_key)
+                    or episode_key_changed
                 )
             )
 
@@ -1527,6 +1579,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 a["source"] == "terminal"
                 and active_addr
                 and a.get("address") == active_addr
+                and not a.get("ambiguousAddress")
             )
             viewing = bool(term_viewing or t3_viewing)
             if (
@@ -1874,7 +1927,7 @@ def cmd_hook(event: str) -> None:
 
     status = "working"
     message = ""
-    if ev in ("userpromptsubmit", "pretooluse", "working", "start"):
+    if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "working", "start"):
         status = "working"
         tool = payload.get("tool_name") or ""
         message = f"Running {tool}" if tool else "Working"

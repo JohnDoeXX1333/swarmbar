@@ -268,7 +268,7 @@ Scope {
     function directAgentKind(appName) {
         const a = normalizeMatchText(appName)
         if (!a) return ""
-        if (a === "t3 code" || a === "t3code") return "t3"
+        if (a === "t3 code" || a === "t3code" || /^t3\s*code\s+(alpha|beta|nightly|dev|canary)$/.test(a)) return "t3"
         if (a === "claude" || a === "claude code") return "claude"
         if (a === "codex") return "codex"
         if (a === "opencode") return "opencode"
@@ -346,7 +346,17 @@ Scope {
             if (directKind === "t3") {
                 if (matchesActiveOrRecentAgentToast(summary, body)) return true
                 if (!tracked["t3"]) return false
-                return isCompletion || isNeedsInput || isError
+                // Suppress ONLY the exact lifecycle notification titles Swarmbar mirrors (never review guides,
+                // usage-limit alerts, or guest requests whose thread titles happen to contain keywords).
+                const t3Mirrored = (
+                    s === "thread completed"
+                    || s === "turn complete"
+                    || s === "turn completed"
+                    || s === "approval needed"
+                    || s === "input needed"
+                    || s === "thread failed"
+                )
+                return t3Mirrored
             }
             // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
             // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.
@@ -547,14 +557,23 @@ Scope {
                 return !same
             }
         }
-        // Stack cap: evict the oldest transient card first; never permanently drop sticky blocked-agent cards
+        // Stack cap: evict dismissing or transient cards first; never permanently drop active sticky blocked-agent cards
         while (activeModel.count >= 5) {
             let victim = -1
+            // 1. Prefer removing any card already animating out (never re-queue a resolved/dismissing card)
+            for (let i = activeModel.count - 1; i >= 0; i--) {
+                if (activeModel.get(i).dismissing) { victim = i; break }
+            }
+            if (victim >= 0) {
+                removeById(activeModel.get(victim).nid, true, true)
+                continue
+            }
+            // 2. Next prefer evicting the oldest non-sticky transient card
             for (let i = activeModel.count - 1; i >= 0; i--) {
                 if (!activeModel.get(i).sticky) { victim = i; break }
             }
             if (victim < 0) {
-                // All 5 visible cards are sticky: queue a non-sticky newcomer, or queue the oldest sticky card
+                // All 5 visible cards are active sticky cards: queue a non-sticky newcomer, or queue the oldest sticky card
                 if (!entry.sticky) {
                     queueEntry(entry)
                     return false

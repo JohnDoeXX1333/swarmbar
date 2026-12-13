@@ -837,7 +837,7 @@ class SwarmbarRegressionTests(unittest.TestCase):
             201: ("zsh", "zsh", "/tmp"),
             202: ("claude", "/usr/bin/claude", "/home/dev/app"),
         }
-        hook_nested = {"kind": "claude", "status": "waiting", "ts": now - 3, "message": "Approve", "cwd": "/home/dev/app", "agent_pid": 202, "ancestors": [100, 101, 200, 201, 202]}
+        hook_nested = {"kind": "claude", "status": "waiting", "ts": now - 3, "message": "Approve", "cwd": "/home/dev/app", "agent_pid": 202, "ancestors": [202, 201, 200, 101, 100]}
         agents_nested, _ = ar.collect_terminal_agents(clients_nested, children_nested, info_nested, [hook_nested], now)
         self.assertEqual([a["id"] for a in agents_nested], ["win:0xB"])
         self.assertEqual(agents_nested[0]["status"], "waiting")
@@ -952,6 +952,115 @@ class SwarmbarRegressionTests(unittest.TestCase):
                     self.assertNotIn("t3:th-ua2", {n["agentId"] for n in snap2["nudges"]})
                     by2 = {a["id"]: a for a in snap2["agents"]}
                     self.assertTrue(by2["t3:th-ua2"]["acked"])
+
+    def test_round4_failed_run_pr_watch_nested_hook_ambiguous_view_and_bg_ua_shrink(self) -> None:
+        now = time.time()
+        # 1. Nested terminal: ghostty(100)->zsh(101)->claude(102) and zsh(101)->kitty(200)->zsh(201)->claude(202)
+        #    Inner waiting hook (5s old) MUST NOT hijack outer ghostty's own done hook (60s old).
+        clients_nest = [
+            {"class": "com.mitchellh.ghostty", "address": "0xOUTER", "workspace": {"id": 1}, "title": "✳ Outer", "pid": 100},
+            {"class": "kitty", "address": "0xINNER", "workspace": {"id": 2}, "title": "✳ Inner", "pid": 200},
+        ]
+        children_nest = {100: [101], 101: [102, 200], 200: [201], 201: [202]}
+        info_nest = {
+            100: ("ghostty", "ghostty", "/tmp"),
+            101: ("zsh", "zsh", "/tmp"),
+            102: ("claude", "/usr/bin/claude", "/home/dev/outer"),
+            200: ("kitty", "kitty", "/tmp"),
+            201: ("zsh", "zsh", "/tmp"),
+            202: ("claude", "/usr/bin/claude", "/home/dev/inner"),
+        }
+        hooks_nest = [
+            {"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Inner perm", "cwd": "/home/dev/inner", "agent_pid": 202, "ancestors": [202, 201, 200, 101, 100]},
+            {"kind": "claude", "status": "done", "ts": now - 60, "message": "", "cwd": "/home/dev/outer", "agent_pid": 102, "ancestors": [102, 101, 100]},
+        ]
+        agents_nest, _ = ar.collect_terminal_agents(clients_nest, children_nest, info_nest, hooks_nest, now)
+        by_nest = {a["id"]: a for a in agents_nest}
+        self.assertEqual(by_nest["win:0xINNER"]["status"], "waiting")
+        self.assertEqual(by_nest["win:0xOUTER"]["status"], "done")
+
+        # 2. Failed T3 run with active PR watch -> MUST be error (never parked in working),
+        #    and >2h old failed run with active PR watch -> MUST be idle (never parked in working)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            pr_payload = json.dumps({"pullRequests": [{"host": "github.com", "repository": "a/b", "number": 9, "watch": {"until": "merged", "checksPending": True}}]})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-fail-pr', 'p1', 'Failed PR', 'antigravity', ?, NULL, NULL, ?)", (iso_ago(20), pr_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-fpr', 'th-fail-pr', 1, 'failed', ?, ?)", (iso_ago(40), iso_ago(20)))
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-old-fail', 'p1', 'Old Failed PR', 'antigravity', ?, NULL, NULL, ?)", (iso_ago(9000), pr_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-ofpr', 'th-old-fail', 1, 'failed', ?, ?)", (iso_ago(9100), iso_ago(9000)))
+            conn.commit()
+            conn.close()
+            with mock.patch.object(ar, "T3_DB", db):
+                t3_agents = ar.collect_t3_agents({"workspace": 2, "address": "0x2"}, now, {})
+            by_t3 = {a["id"]: a for a in t3_agents}
+            self.assertEqual(by_t3["t3:th-fail-pr"]["status"], "error")
+            self.assertEqual(by_t3["t3:th-old-fail"]["status"], "idle")
+
+            # 3. Ambiguous shared-PID hook row is NOT auto-acked or muted when borrowed window is focused,
+            #    AND shrinking bg_ua:a,b -> bg_ua:b keeps ack without re-alerting, while adding c DOES alert
+            amb_row = {
+                "id": "hook:claude:301",
+                "source": "terminal",
+                "kind": "claude",
+                "title": "repo-b",
+                "project": "repo-b",
+                "status": "waiting",
+                "detail": "Approve Bash",
+                "workspace": 2,
+                "address": "0xA",
+                "ambiguousAddress": True,
+                "threadId": "",
+                "updatedAt": now - 1,
+                "eventTs": now - 1,
+            }
+            ua_row_ab = {
+                "id": "t3:th-multi-ua",
+                "source": "t3",
+                "kind": "t3",
+                "title": "Multi UA",
+                "project": "demo",
+                "status": "waiting",
+                "detail": "Needs your action",
+                "workspace": 2,
+                "address": "0x2",
+                "threadId": "th-multi-ua",
+                "updatedAt": now - 10,
+                "eventTs": 0.0,
+                "episodeKey": "bg_ua:a,b",
+            }
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                # Warm daemon with initial empty commit
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [], "terminal": [], "herdr": []}, {"t3": True, "terminal": True, "herdr": True}, "0xA", "A")):
+                    ar.build_snapshot(emit_nudges=True)
+                # Poll 1: 0xA is focused, but amb_row has ambiguousAddress=True -> MUST still emit critical nudge
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [dict(ua_row_ab)], "terminal": [dict(amb_row)], "herdr": []}, {"t3": True, "terminal": True, "herdr": True}, "0xA", "A")):
+                    s1 = ar.build_snapshot(emit_nudges=True)
+                self.assertIn("hook:claude:301", {n["agentId"] for n in s1["nudges"]})
+                self.assertIn("t3:th-multi-ua", {n["agentId"] for n in s1["nudges"]})
+
+                # Ack Multi UA, then resolve task 'a' so only 'b' remains -> MUST stay acked with 0 nudges
+                ar.cmd_ack("t3:th-multi-ua")
+                ua_row_b = dict(ua_row_ab, episodeKey="bg_ua:b")
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [ua_row_b], "terminal": [dict(amb_row)], "herdr": []}, {"t3": True, "terminal": True, "herdr": True}, "0xA", "A")):
+                    s2 = ar.build_snapshot(emit_nudges=True)
+                self.assertNotIn("t3:th-multi-ua", {n["agentId"] for n in s2["nudges"]})
+                self.assertTrue({a["id"]: a for a in s2["agents"]}["t3:th-multi-ua"]["acked"])
+
+                # Adding brand-new task 'c' (bg_ua:b,c) -> MUST re-alert and clear ack
+                ua_row_bc = dict(ua_row_ab, episodeKey="bg_ua:b,c")
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [ua_row_bc], "terminal": [dict(amb_row)], "herdr": []}, {"t3": True, "terminal": True, "herdr": True}, "0xA", "A")):
+                    s3 = ar.build_snapshot(emit_nudges=True)
+                self.assertIn("t3:th-multi-ua", {n["agentId"] for n in s3["nudges"]})
+                self.assertFalse({a["id"]: a for a in s3["agents"]}["t3:th-multi-ua"]["acked"])
 
 
 if __name__ == "__main__":
