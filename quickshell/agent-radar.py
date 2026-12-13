@@ -6,6 +6,7 @@ Tracks: T3 Code, Claude Code, OMP, Agy/Agy2, Codex, Pi, OpenCode, Herdr across a
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -347,6 +348,47 @@ def _interrupt_answer(transcript: str, since: float) -> str:
     return answer
 
 
+def _squash_cmd(text: str) -> str:
+    return re.sub(r"[\s'\"\\\x00]+", "", text)
+
+
+def _shell_digest(command: str) -> str:
+    """Fingerprint of a Bash command that survives shell quoting, without writing the command to disk."""
+    head = _squash_cmd(command.split("|")[0])[:80]  # Claude may add "< /dev/null" before the first pipe
+    return f"{len(head)}:{hashlib.sha256(head.encode()).hexdigest()[:16]}" if head else ""
+
+
+def _proc_start(pid: int) -> float:
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(errors="ignore")
+        ticks = int(stat_txt[stat_txt.rfind(")") + 2 :].split()[19])
+        btime = next(line for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
+        return int(btime.split()[1]) + ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return 0.0
+
+
+def _approved_shell_running(
+    h: dict[str, Any], children: dict[int, list[int]], info: dict[int, tuple[str, str, str]]
+) -> bool:
+    """No hook fires on approval: the asked command running under the agent is the only sign of it."""
+    length, _, want = str(h.get("shell_digest") or "").partition(":")
+    apid = int(h.get("agent_pid") or 0)
+    if h.get("status") != "waiting" or not want or apid not in info:
+        return False
+    asked = float(h.get("ts", 0))
+    for pid, _comm, cmd, _cwd in get_descendants(apid, children, info, max_depth=2):
+        if "shell-snapshots/" not in cmd:
+            continue
+        flat = _squash_cmd(cmd)
+        if any(
+            hashlib.sha256(flat[m.end() : m.end() + int(length)].encode()).hexdigest()[:16] == want
+            for m in re.finditer("eval", flat)
+        ) and _proc_start(pid) >= asked - 1.5:
+            return True
+    return False
+
+
 def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, Any]]:
     if not HOOKS_DIR.exists():
         return []
@@ -646,22 +688,32 @@ def _title_shows_agent(title: str, kind: str, cwd: str) -> bool:
     return t.startswith(kind) or (bool(cwd) and t == Path(cwd).name.lower())
 
 
+def _thread_owners(conn: Any) -> dict[str, str]:
+    """Thread that shows each thread's state: like T3, climb parents while it is a subagent or side chat."""
+    lineage = {
+        r[0]: tuple(r[1:])
+        for r in conn.execute(
+            "SELECT thread_id, json_extract(payload_json, '$.lineage.relationshipToParent'), "
+            "json_extract(payload_json, '$.lineage.sideChat'), json_extract(payload_json, '$.lineage.parentThreadId'), "
+            "json_extract(payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads"
+        )
+    }
+    owners: dict[str, str] = {}
+    for tid in lineage:
+        cur, seen = tid, set()
+        while cur in lineage and cur not in seen:
+            rel, side_chat, parent, root = lineage[cur]
+            if rel != "subagent" and not side_chat:
+                break
+            seen.add(cur)
+            # With the parent missing from the table, the root is the best guess
+            cur = parent if parent in lineage else (root or parent or cur)
+        owners[tid] = cur
+    return owners
+
+
 def _wait_owner_sql(alias: str, own_id: str) -> str:
-    """Thread that shows a wait: subagents roll up to the root, side chats to the thread they were opened from."""
-    pj = f"{alias}.payload_json"
-    rel = f"json_extract({pj}, '$.lineage.relationshipToParent')"
-    root = f"json_extract({pj}, '$.lineage.rootThreadId')"
-    parent = f"json_extract({pj}, '$.lineage.parentThreadId')"
-    return (
-        f"CASE WHEN {rel} = 'subagent' THEN COALESCE({root}, {parent}, {own_id}) "
-        f"WHEN COALESCE(json_extract({pj}, '$.lineage.sideChat'), 0) = 1 THEN COALESCE("
-        "(SELECT json_extract(sp.payload_json, '$.lineage.rootThreadId') "
-        "FROM orchestration_v2_projection_threads sp "
-        f"WHERE sp.thread_id = {parent} "
-        "AND json_extract(sp.payload_json, '$.lineage.relationshipToParent') = 'subagent'), "
-        f"{parent}, {root}, {own_id}) "
-        f"ELSE {own_id} END"
-    )
+    return f"COALESCE(swarm_owner({alias}.thread_id), {own_id})"
 
 
 def _all_agent_desc_pids(descendants: list[tuple[int, str, str, str]]) -> set[int]:
@@ -737,6 +789,10 @@ def collect_terminal_agents(
             int(h.get("agent_pid") or 0) in info
             and _is_oneshot_agent_cmd(str(h.get("kind") or "claude"), info[int(h["agent_pid"])][1])
         )
+    ]
+    hooks = [
+        {**h, "status": "working", "ts": now, "message": "Running Bash"} if _approved_shell_running(h, children, info) else h
+        for h in hooks
     ]
     agents: list[dict[str, Any]] = []
     t3_window: dict[str, Any] = {}
@@ -1399,6 +1455,7 @@ def _collect_t3_agents(
     try:
         conn = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=0.6)
         conn.row_factory = sqlite3.Row
+        conn.create_function("swarm_owner", 1, _thread_owners(conn).get)
         has_subagents_tbl = bool(
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_subagents'"
@@ -1492,7 +1549,7 @@ def _collect_t3_agents(
         subagents_union_sql = (
             """
               UNION
-              SELECT s.thread_id AS parent_id,
+              SELECT COALESCE(swarm_owner(s.thread_id), s.thread_id) AS parent_id,
                      COALESCE(s.child_thread_id, s.subagent_id) AS child_id
               FROM orchestration_v2_projection_subagents s
               LEFT JOIN orchestration_v2_projection_threads c ON c.thread_id = s.child_thread_id
@@ -1665,7 +1722,7 @@ def _collect_t3_agents(
                      SUM(CASE WHEN ti.type = 'secret_request' THEN 1 ELSE 0 END) AS secret_cnt,
                      SUM(CASE WHEN ti.type = 'link_request' THEN 1 ELSE 0 END) AS link_cnt,
                      SUM(CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                               AND COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id) != ti.thread_id
+                               AND {_wait_owner_sql('tt', 'ti.thread_id')} != ti.thread_id
                               THEN 1 ELSE 0 END) AS child_item_cnt,
                      MIN(ti.updated_at) AS item_since,
                      GROUP_CONCAT(ti.turn_item_id) AS item_ids
@@ -1742,15 +1799,13 @@ def _collect_t3_agents(
                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             ),
             active_child_pairs AS (
-              SELECT COALESCE(json_extract(c.payload_json, '$.lineage.rootThreadId'),
-                              json_extract(c.payload_json, '$.lineage.parentThreadId')) AS parent_id,
+              SELECT {_wait_owner_sql('c', 'c.thread_id')} AS parent_id,
                      c.thread_id AS child_id
               FROM active_run_threads art
               JOIN orchestration_v2_projection_threads c ON c.thread_id = art.thread_id
               WHERE c.deleted_at IS NULL AND c.archived_at IS NULL
                 AND json_extract(c.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                AND COALESCE(json_extract(c.payload_json, '$.lineage.rootThreadId'),
-                             json_extract(c.payload_json, '$.lineage.parentThreadId')) IS NOT NULL
+                AND {_wait_owner_sql('c', 'c.thread_id')} != c.thread_id
               {subagents_union_sql}
             ),
             active_child_counts AS (
@@ -1766,7 +1821,7 @@ def _collect_t3_agents(
               SELECT {_wait_owner_sql('rt', 'req.thread_id')} AS thread_id,
                      COUNT(*) AS cnt,
                      SUM(CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                               AND COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) != req.thread_id
+                               AND {_wait_owner_sql('rt', 'req.thread_id')} != req.thread_id
                               THEN 1 ELSE 0 END) AS child_cnt,
                      {req_kind_cmd_sql} AS cmd_cnt,
                      {req_kind_inp_sql} AS input_cnt,
@@ -2724,6 +2779,7 @@ def cmd_hook(event: str) -> None:
     hook_tool = str(payload.get("tool_name") or "").strip()
     hook_agent_id = str(payload.get("agent_id") or payload.get("agentId") or "").strip()
     is_subagent_hook = bool(hook_agent_id)
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     from_request = ev == "permissionrequest"
     if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "posttoolbatch", "working", "start"):
         status = "working"
@@ -2786,6 +2842,7 @@ def cmd_hook(event: str) -> None:
         "waiting_tool": waiting_tool[:64],
         "waiting_agent_id": hook_agent_id[:64] if status == "waiting" else "",
         "from_request": from_request,
+        "shell_digest": _shell_digest(str(tool_input.get("command") or "")) if from_request and hook_tool == "Bash" else "",
         "transcript_path": str(payload.get("transcript_path") or ""),
         "cwd": cwd,
         "pid": os.getppid(),

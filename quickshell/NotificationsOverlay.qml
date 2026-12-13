@@ -51,7 +51,7 @@ Scope {
         if (a.startsWith("signal")) return { body: "New message" }
         if (a === "slack") return { body: "New message" }
         if (a === "thunderbird") return { body: "New mail" }
-        if (a.startsWith("zen")) return { body: "New notification" }
+        if (/^zen($|[^a-z]|browser)/.test(a)) return { body: "New notification" }
         return null
     }
 
@@ -155,7 +155,7 @@ Scope {
             let ws = ""
             if (bodyParts.length > 1) {
                 const last = bodyParts[bodyParts.length - 1]
-                if (/^WS \d+$/.test(last) || /^[A-Z0-9]+$/.test(last)) ws = bodyParts.pop()
+                if (/^WS -?\d+$/.test(last) || /^[A-Z0-9]+$/.test(last)) ws = bodyParts.pop()
             }
             detail = bodyParts.join(" · ")
             const waitingBody = detail.indexOf("Waiting") === 0 || detail === "Needs input"
@@ -624,6 +624,11 @@ Scope {
 
     // Returns false when the entry only refreshed an identical card (no new chime)
     function insertOrUpdateCard(entry) {
+        // This card supersedes the agent's older queued one, which a later dismissal would otherwise bring back
+        if (entry.agentId && entry.agentId.length > 0 && queuedEntries.length > 0) {
+            const kept = queuedEntries.filter(queued => queued.agentId !== entry.agentId)
+            if (kept.length !== queuedEntries.length) queuedEntries = kept
+        }
         if (entry.nid > 0) {
             for (let i = 0; i < activeModel.count; i++) {
                 const cur = activeModel.get(i)
@@ -659,17 +664,25 @@ Scope {
                 removeById(activeModel.get(victim).nid, true, true)
                 continue
             }
-            // 2. Next prefer evicting the oldest non-sticky transient card
+            // 2. Next prefer evicting the oldest non-sticky transient card, never a critical alert
             for (let i = activeModel.count - 1; i >= 0; i--) {
-                if (!activeModel.get(i).sticky) { victim = i; break }
+                const row = activeModel.get(i)
+                if (!row.sticky && row.kind !== "critical") { victim = i; break }
             }
             if (victim < 0) {
-                // All 5 visible cards are active sticky cards: queue a non-sticky newcomer, or queue the oldest sticky card
-                if (!entry.sticky) {
+                // Only blocked-agent and critical cards are left: queue an ordinary newcomer. A blocked or
+                // critical one takes the oldest blocked card's slot, which returns when a slot frees up.
+                if (!entry.sticky && entry.kind !== "critical") {
                     queueEntry(entry)
                     return false
                 }
-                victim = activeModel.count - 1
+                for (let i = activeModel.count - 1; i >= 0; i--) {
+                    if (activeModel.get(i).sticky) { victim = i; break }
+                }
+                if (victim < 0) {
+                    removeById(activeModel.get(activeModel.count - 1).nid, true, true)
+                    continue
+                }
                 const vrow = activeModel.get(victim)
                 queueEntry({
                     nid: vrow.nid,

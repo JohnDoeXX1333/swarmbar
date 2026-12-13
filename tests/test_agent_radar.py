@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -2306,6 +2308,127 @@ class SwarmbarRegressionTests(unittest.TestCase):
             [win("0xA", "⠂ alpha"), win("0xB", "✳ beta")], children, info, hooks, now)
         self.assertEqual({a["address"]: (a["status"], a["project"]) for a in agents},
                          {"0xA": ("working", "alpha"), "0xB": ("idle", "beta")})
+
+    def test_round17_fork_subagent_waits_roll_up_to_the_fork_not_its_source(self) -> None:
+        def run_case(pending: bool, archive_source: bool) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                db = Path(td) / "fork.sqlite"
+                conn = make_t3_db(db)
+                for tid, rel, parent, run_status in (("src", None, None, "completed"), ("fork", "fork", "src", "completed"),
+                                                     ("child", "subagent", "fork", "running")):
+                    lineage = {"relationshipToParent": rel, "parentThreadId": parent, "rootThreadId": "src"}
+                    conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'p1',?,'claude',?,NULL,NULL,?)",
+                                 (tid, tid, iso_ago(20), json.dumps({"lineage": lineage})))
+                    conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,1,?,?,?)",
+                                 (f"r-{tid}", tid, run_status, iso_ago(60), None if run_status == "running" else iso_ago(30)))
+                conn.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('s1','fork','child','running',NULL)")
+                if pending:
+                    conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('q1','child','command','pending',?)",
+                                 (iso_ago(5),))
+                if archive_source:
+                    conn.execute("UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='src'", (iso_ago(10),))
+                conn.commit()
+                conn.close()
+                with mock.patch.object(ar, "T3_DB", db):
+                    rows, ok = ar._collect_t3_agents({}, time.time(), {})
+            self.assertTrue(ok)
+            return {a["id"]: a["status"] for a in rows}
+
+        self.assertEqual(run_case(True, False), {"t3:fork": "waiting", "t3:src": "done"})
+        self.assertEqual(run_case(True, True), {"t3:fork": "waiting"})
+        self.assertEqual(run_case(False, False), {"t3:fork": "working", "t3:src": "done"})
+
+    def test_round17_approved_shell_command_stops_asking_while_it_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "hooks"
+            with mock.patch.object(ar, "HOOKS_DIR", hdir), mock.patch.object(ar, "signal_waybar"):
+                fake_in = mock.Mock()
+                fake_in.isatty.return_value = False
+                fake_in.read.return_value = json.dumps({"session_id": "s", "tool_name": "Bash", "cwd": "/home/u/app",
+                                                        "tool_input": {"command": "npm run build -- --name 'a b' | tail -5"}})
+                with mock.patch.object(ar.sys, "stdin", fake_in):
+                    ar.cmd_hook("permissionrequest")
+                rec = json.loads((hdir / "s.json").read_text())
+        self.assertNotIn("npm", json.dumps(rec))  # the command itself is not written to disk
+        rec.update(agent_pid=102, ancestors=[102, 101, 100])
+
+        def shell(command: str) -> str:
+            return "\x00".join(["/usr/bin/zsh", "-c", "source /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh && "
+                                f"eval '{command}' < /dev/null && pwd -P >| /tmp/claude-cwd"])
+
+        def status(child_cmd: str | None, started_after: float) -> str:
+            children = {100: [101], 101: [102], 102: [200] if child_cmd else []}
+            info = {101: ("zsh", "zsh", "/home/u/app"), 102: ("claude", "claude", "/home/u/app")}
+            if child_cmd:
+                info[200] = ("zsh", child_cmd, "/home/u/app")
+            clients = [{"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1},
+                        "title": "u@host: ~/app", "pid": 100}]
+            with mock.patch.object(ar, "_proc_start", return_value=rec["ts"] + started_after):
+                agents, _ = ar.collect_terminal_agents(clients, children, info, [dict(rec)], rec["ts"] + 20)
+            return agents[0]["status"]
+
+        ran = "npm run build -- --name '\\''a b'\\'' < /dev/null | tail -5"
+        self.assertEqual(status(None, 0), "waiting")
+        self.assertEqual(status(shell(ran), 3), "working")
+        self.assertEqual(status(shell("sleep 100"), 3), "waiting")  # another session's or subagent's command
+        self.assertEqual(status(shell(ran), -60), "waiting")  # already running before the prompt
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
+    def test_round17_notification_stack_shows_critical_alerts_and_drops_stale_queued_cards(self) -> None:
+        qml = Path(__file__).resolve().parent.parent / "quickshell" / "NotificationsOverlay.qml"
+        script = r"""
+const src=require('fs').readFileSync(process.argv[1],'utf8');
+const grab=n=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+const names=['resolveAgent','queueEntry','insertOrUpdateCard','drainQueue','requestDismiss','removeById'];
+function world(){
+  const rows=[];
+  const model={get count(){return rows.length},get:i=>rows[i],insert:(i,e)=>rows.splice(i,0,{...e}),remove:i=>rows.splice(i,1),
+    set:(i,e)=>Object.assign(rows[i],e),setProperty:(i,k,v)=>{rows[i][k]=v}};
+  const api=new Function('activeModel',`let queuedEntries=[],liveObjects={},paused=false;function playChime(){}
+    ${names.map(grab).join('\n')}
+    return {insertOrUpdateCard,requestDismiss,removeById,q:()=>queuedEntries}`)(model);
+  return {...api,rows};
+}
+let nid=0;
+const card=(agentId,sticky,kind)=>({nid:--nid,agentId,sticky,kind,summary:agentId||kind,detail:'',tone:'',rev:0});
+const settle=w=>{for(const r of [...w.rows]) if(r.dismissing) w.removeById(r.nid,true)};
+const out={};
+let w=world();
+for(let i=1;i<=5;i++) w.insertOrUpdateCard(card('win:'+i,true,'ai'));
+w.insertOrUpdateCard(card('',false,'critical'));
+out.criticalShown=w.rows.some(r=>r.kind==='critical');
+w.insertOrUpdateCard(card('win:6',true,'ai'));
+out.criticalKept=w.rows.some(r=>r.kind==='critical');
+w.insertOrUpdateCard(card('',false,'normal'));
+out.normalQueued=!w.rows.some(r=>r.kind==='normal');
+out.blockedKept=w.rows.length+w.q().filter(r=>r.sticky).length;
+w=world();
+for(let i=1;i<=6;i++) w.insertOrUpdateCard(card('win:'+i,true,'ai'));
+w.insertOrUpdateCard(card('win:1',true,'ai'));
+w.requestDismiss(w.rows.find(r=>r.agentId==='win:1').nid); settle(w);
+w.requestDismiss(w.rows.find(r=>r.agentId==='win:2').nid); settle(w);
+out.dismissedBack=w.rows.concat(w.q()).some(r=>r.agentId==='win:1');
+console.log(JSON.stringify(out));
+"""
+        res = subprocess.run(["node", "-e", script, str(qml)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"criticalShown": True, "criticalKept": True, "normalQueued": True,
+                                                  "blockedKept": 7, "dismissedBack": False})
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
+    def test_round17_privacy_rule_is_for_zen_only_and_special_workspace_tag_leaves_the_detail(self) -> None:
+        qml = Path(__file__).resolve().parent.parent / "quickshell" / "NotificationsOverlay.qml"
+        script = r"""
+const src=require('fs').readFileSync(process.argv[1],'utf8');
+const grab=n=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+const api=new Function(`${grab('privacyRuleFor')}${grab('decorate')} return {privacyRuleFor,decorate}`)();
+const hidden=n=>api.privacyRuleFor(n)!==null;
+const card=api.decorate({appName:'Claude',summary:'Fix bug',body:'Needs approval · WS -98',kind:'critical',agentId:'win:1'});
+console.log(JSON.stringify({zen:['Zen','Zen Browser','zen-browser','zenbrowser'].map(hidden),zenity:hidden('zenity'),detail:card.detail}));
+"""
+        res = subprocess.run(["node", "-e", script, str(qml)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"zen": [True] * 4, "zenity": False, "detail": "Needs approval"})
 
 
 if __name__ == "__main__":
