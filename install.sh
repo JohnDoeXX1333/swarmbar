@@ -29,6 +29,20 @@ else
 fi
 if [[ ! -f "$QS_DIR/qmldir" ]]; then
   install -m 644 "$SCRIPT_DIR/quickshell/qmldir.example" "$QS_DIR/qmldir"
+  # Preserve existing sibling QML components in $QS_DIR (creating a qmldir hides undeclared .qml types)
+  for qml in "$QS_DIR"/*.qml; do
+    [[ -f "$qml" ]] || continue
+    base="$(basename "$qml")"
+    stem="${base%.qml}"
+    [[ "$stem" == "shell" || "$stem" == "shell.example" ]] && continue
+    [[ "$stem" =~ ^[A-Z][A-Za-z0-9_]*$ ]] || continue
+    grep -Eq "(^| )${stem} " "$QS_DIR/qmldir" && continue
+    if head -n 5 "$qml" | grep -Eiq '^[[:space:]]*pragma[[:space:]]+Singleton\b'; then
+      echo "singleton $stem 1.0 $base" >> "$QS_DIR/qmldir"
+    else
+      echo "$stem 1.0 $base" >> "$QS_DIR/qmldir"
+    fi
+  done
 else
   if [[ -s "$QS_DIR/qmldir" && -n "$(tail -c1 "$QS_DIR/qmldir")" ]]; then
     printf '\n' >> "$QS_DIR/qmldir"

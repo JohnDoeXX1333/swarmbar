@@ -283,7 +283,7 @@ Scope {
     function directAgentKind(appName) {
         const a = normalizeMatchText(appName)
         if (!a) return ""
-        if (a === "t3 code" || a === "t3code" || /^t3\s*code\s+(alpha|beta|nightly|dev|canary)$/.test(a)) return "t3"
+        if (a === "t3 code" || a === "t3code" || /^t3\s*code\s+\(?(alpha|beta|nightly|dev|canary)\)?$/.test(a)) return "t3"
         if (a === "claude" || a === "claude code") return "claude"
         if (a === "codex") return "codex"
         if (a === "opencode") return "opencode"

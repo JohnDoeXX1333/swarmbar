@@ -1464,6 +1464,93 @@ class SwarmbarRegressionTests(unittest.TestCase):
             self.assertEqual(by_t3["t3:th-root"]["status"], "waiting")
             self.assertNotIn("t3:th-sc", by_t3)
 
+    def test_round9_split_pane_proc_kind_shared_codex_spinner_and_action_required(self) -> None:
+        now = time.time()
+        # 1. Single terminal window with 2 sibling Claude tabs/panes: blocked tab B MUST surface as waiting
+        clients_tab = [
+            {"class": "kitty", "address": "0xA", "workspace": {"id": 2}, "title": "✳ task a", "pid": 1000},
+        ]
+        children_tab = {1000: [1001, 1002], 1001: [1003], 1002: [1004]}
+        info_tab = {
+            1000: ("kitty", "kitty", "/tmp"),
+            1001: ("zsh", "zsh", "/home/u/projA"),
+            1002: ("zsh", "zsh", "/home/u/projB"),
+            1003: ("claude", "/usr/bin/claude", "/home/u/projA"),
+            1004: ("claude", "/usr/bin/claude", "/home/u/projB"),
+        }
+        hooks_tab = [
+            {"kind": "claude", "status": "done", "ts": now - 900, "message": "", "cwd": "/home/u/projA", "agent_pid": 1003, "ancestors": [1003, 1001, 1000]},
+            {"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Approve Bash", "cwd": "/home/u/projB", "agent_pid": 1004, "ancestors": [1004, 1002, 1000]},
+        ]
+        agents_tab, _ = ar.collect_terminal_agents(clients_tab, children_tab, info_tab, hooks_tab, now)
+        by_tab = {a["id"]: a for a in agents_tab}
+        self.assertIn("pane:0xA:1004", by_tab)
+        self.assertEqual(by_tab["pane:0xA:1004"]["status"], "waiting")
+        self.assertEqual(by_tab["pane:0xA:1004"]["project"], "projB")
+
+        # 2. _detect_proc_kind must match executable/script basename only (never substring like /bin/claude-creds-watch)
+        self.assertEqual(ar._detect_proc_kind("python3", "/usr/bin/python3 /home/u/.local/bin/claude-creds-watch"), "")
+        self.assertEqual(ar._detect_proc_kind("tail", "tail -f /usr/local/bin/codex.log"), "")
+        self.assertEqual(ar._detect_proc_kind("ompi_info", "/usr/bin/ompi_info --all"), "")
+        self.assertEqual(ar._detect_proc_kind("less", "less /usr/bin/agy-wrapper"), "")
+        self.assertEqual(ar._detect_proc_kind("node", "/usr/bin/node /usr/lib/codex/bin/codex.js"), "codex")
+
+        # 3. Shared-PID terminal: Claude window `✳ Fix bug` + Codex spinner window `⠋ repo` (or `⠋ work`)
+        #    MUST classify Codex window as codex working without creating a duplicate proc:codex row.
+        clients_sh = [
+            {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "✳ Fix bug", "pid": 1100},
+            {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "⠋ repo", "pid": 1100},
+        ]
+        children_sh = {1100: [1101, 1102]}
+        info_sh = {
+            1100: ("ghostty", "ghostty", "/tmp"),
+            1101: ("claude", "/usr/bin/claude", "/home/u/fix"),
+            1102: ("codex", "/usr/bin/codex", "/home/u/repo"),
+        }
+        agents_sh, _ = ar.collect_terminal_agents(clients_sh, children_sh, info_sh, [], now)
+        self.assertEqual(
+            [(a["id"], a["kind"], a["status"]) for a in agents_sh],
+            [("win:0x1", "claude", "idle"), ("win:0x2", "codex", "working")],
+        )
+
+        # 4. Codex `[ ! ] Action Required | repo` (and blinking `[ . ] Action Required`) MUST be waiting, never Done
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c1 = [{"class": "kitty", "address": "0xC", "workspace": {"id": 2}, "title": "⠋ repo", "pid": 1200}]
+            c2 = [{"class": "kitty", "address": "0xC", "workspace": {"id": 2}, "title": "[ ! ] Action Required | repo", "pid": 1200}]
+            c3 = [{"class": "kitty", "address": "0xC", "workspace": {"id": 2}, "title": "[ . ] Action Required | repo", "pid": 1200}]
+            ch_c = {1200: [1201]}
+            inf_c = {1200: ("kitty", "kitty", "/tmp"), 1201: ("codex", "/usr/bin/codex", "/home/u/repo")}
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "scan_proc_tree", return_value=(ch_c, inf_c)),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c1, "", "", True)):
+                    s1 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s1["agents"][0]["status"], "working")
+
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c2, "", "", True)):
+                    s2 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s2["agents"][0]["status"], "waiting")
+                self.assertEqual(s2["agents"][0]["title"], "repo")
+                self.assertEqual(len(s2["nudges"]), 1)
+                self.assertEqual(s2["nudges"][0]["kind"], "critical")
+                self.assertIn("Action required", s2["nudges"][0]["body"])
+
+                # Blinking [ . ] Action Required MUST stay waiting without re-firing a second nudge
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c3, "", "", True)):
+                    s3 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s3["agents"][0]["status"], "waiting")
+                self.assertEqual(s3["nudges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,10 @@ TERMINAL_CLASSES = (
 )
 
 
+CODEX_ACTION_REQUIRED_RE = re.compile(r"^\[\s*[!.]\s*\]\s*Action Required\b", re.IGNORECASE)
+CODEX_ACTION_STRIP_RE = re.compile(r"^\[\s*[!.]\s*\]\s*Action Required\s*(?:[|·:\-]\s*)?", re.IGNORECASE)
+
+
 def has_spinner(title: str) -> bool:
     if not title:
         return False
@@ -64,8 +68,13 @@ def has_spinner(title: str) -> bool:
     return False
 
 
+def has_waiting_title(title: str) -> bool:
+    return bool(CODEX_ACTION_REQUIRED_RE.match((title or "").strip()))
+
+
 def clean_title(title: str, fallback: str = "") -> str:
     t = (title or "").strip()
+    t = CODEX_ACTION_STRIP_RE.sub("", t).strip()
     while t and (
         t[0] in ("✳", "✦", "π", ">", "·", "•", " ", "⏳", "◐", "◓", "◑", "◒")
         or (0x2800 <= ord(t[0]) <= 0x28FF)
@@ -429,22 +438,41 @@ def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str, bool]:
     return clients, active_addr, active_title, clients_ok
 
 
+RUNTIME_BINS = {"node", "nodejs", "bun", "deno", "python", "python3", "env", "npx", "bunx"}
+
+
+def _argv_bin_names(cmd: str) -> tuple[str, str]:
+    parts = (cmd or "").strip().split()
+    if not parts:
+        return "", ""
+    b0 = Path(parts[0]).name.lower()
+    b1 = ""
+    if b0 in RUNTIME_BINS:
+        for tok in parts[1:5]:
+            if tok.startswith("-"):
+                continue
+            b1 = Path(tok).name.lower()
+            break
+    return b0, b1
+
+
 def _detect_proc_kind(comm: str, cmd: str) -> str:
     c_low = (comm or "").lower()
     cmd_low = (cmd or "").lower()
-    if c_low == "claude" or "/bin/claude" in cmd_low:
+    b0, b1 = _argv_bin_names(cmd)
+    if c_low == "claude" or b0 == "claude" or b1 in ("claude", "claude.js", "claude-code"):
         return "claude"
-    if c_low == "omp" or cmd_low == "omp" or cmd_low.startswith("omp ") or "/bin/omp" in cmd_low:
+    if c_low == "omp" or b0 == "omp" or b1 in ("omp", "omp.js"):
         return "omp"
-    if c_low == "codex" or "/bin/codex" in cmd_low:
+    if c_low == "codex" or b0 == "codex" or b1 in ("codex", "codex.js"):
         return "codex"
-    if c_low == "opencode" or "/bin/opencode" in cmd_low:
+    if c_low == "opencode" or b0 == "opencode" or b1 in ("opencode", "opencode.js"):
         return "opencode"
-    if c_low in ("agy", "agy2") or "--hostname agy" in cmd_low or "/bin/agy" in cmd_low:
+    if c_low in ("agy", "agy2") or b0 in ("agy", "agy2") or b1 in ("agy", "agy2") or "--hostname agy" in cmd_low:
         return "agy"
-    if c_low == "pi" or cmd_low.startswith("pi "):
+    if c_low == "pi" or b0 == "pi" or b1 in ("pi", "pi.js"):
         return "pi"
-    if c_low == "gemini" or "/bin/gemini" in cmd_low:
+    if c_low == "gemini" or b0 == "gemini" or b1 in ("gemini", "gemini.js"):
         return "gemini"
     return ""
 
@@ -489,6 +517,8 @@ def detect_agent_in_window(
         return ("claude", 0, "")
     if t.startswith("π ") or t.startswith("π>"):
         return ("omp", 0, "")
+    if CODEX_ACTION_REQUIRED_RE.match(t):
+        return ("codex", 0, "")
     if t.lower() in ("agy", "agy2"):
         return ("agy", 0, "")
     return None
@@ -579,10 +609,12 @@ def collect_terminal_agents(
             pid_window_counts[wpid] = pid_window_counts.get(wpid, 0) + 1
     terminal_pids = set(pid_window_counts.keys())
 
-    # Pass 1: discover windows, detect agents, and defer shared-PID prev_kind fallback until title-claimed CLIs are counted
+    # Pass 1: discover windows, detect agents, and defer shared-PID spinner/prev_kind resolution
+    # until explicit title and cwd-basename matches have claimed their live interactive CLIs.
     pending_rows: list[dict[str, Any]] = []
     shared_claimed: dict[tuple[int, str], int] = {}
     shared_fallbacks: list[dict[str, Any]] = []
+    shared_spinner_windows: list[dict[str, Any]] = []
     shared_desc_by_pid: dict[int, list[tuple[int, str, str, str]]] = {}
     shared_outer_by_pid: dict[int, list[tuple[int, str, str]]] = {}
     shared_windows_by_pid: dict[int, list[dict[str, Any]]] = {}
@@ -606,7 +638,7 @@ def collect_terminal_agents(
 
         desc = get_descendants(win_pid, children, info, stop_pids=terminal_pids)
         if herdr_prio < 2 and any(
-            d[1].lower() == "herdr" or "/herdr" in d[2].lower() or d[2].lower().startswith("herdr ")
+            d[1].lower() == "herdr" or _argv_bin_names(d[2])[0] == "herdr"
             for d in desc
         ):
             herdr_window = {"address": addr, "workspace": ws, "title": title}
@@ -621,40 +653,101 @@ def collect_terminal_agents(
                 shared_desc_by_pid[win_pid] = desc
                 shared_outer_by_pid[win_pid] = _outer_interactive_desc_agents(desc, children, win_pid)
             shared_windows_by_pid.setdefault(win_pid, []).append({"addr": addr, "ws": ws, "title": title})
-        # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
-        # to plain shell windows; let explicit title detections claim live CLIs first, then keep prev_kind
-        # fallbacks only when unclaimed live interactive CLIs of that kind remain.
-        det = detect_agent_in_window(title, [] if shared_pid else desc)
-        if not det and shared_pid and has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()):
-            if any(k == "claude" for _p, k, _c in shared_outer_by_pid.get(win_pid, [])):
-                det = ("claude", 0, "")
-        if not det and shared_pid:
-            prev_kind = str(prev_lookup.get(f"win:{addr}", {}).get("kind") or "")
-            live_cnt = sum(1 for _p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == prev_kind) if prev_kind else 0
-            if prev_kind and live_cnt > 0:
-                shared_fallbacks.append(
+            det = detect_agent_in_window(title, [])
+            if not det:
+                if has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()):
+                    shared_spinner_windows.append(
+                        {
+                            "addr": addr,
+                            "ws": ws,
+                            "title": title,
+                            "win_pid": win_pid,
+                            "pid_set": {win_pid} | {d[0] for d in desc},
+                        }
+                    )
+                prev_kind = str(prev_lookup.get(f"win:{addr}", {}).get("kind") or "")
+                live_cnt = sum(1 for _p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == prev_kind) if prev_kind else 0
+                if prev_kind and live_cnt > 0:
+                    shared_fallbacks.append(
+                        {
+                            "addr": addr,
+                            "ws": ws,
+                            "title": title,
+                            "win_pid": win_pid,
+                            "shared_pid": True,
+                            "kind": prev_kind,
+                            "agent_pid": 0,
+                            "cwd": "",
+                            "pid_set": {win_pid} | {d[0] for d in desc},
+                            "hook": None,
+                            "suppress_idle_done": False,
+                            "live_cnt": live_cnt,
+                        }
+                    )
+                continue
+
+            kind, agent_pid, cwd = det
+            shared_claimed[(win_pid, kind)] = shared_claimed.get((win_pid, kind), 0) + 1
+            claimed_addrs.add(addr)
+            pid_set = {win_pid} | {d[0] for d in desc}
+            if agent_pid:
+                pid_set.add(agent_pid)
+            pending_rows.append(
+                {
+                    "addr": addr,
+                    "ws": ws,
+                    "title": title,
+                    "win_pid": win_pid,
+                    "shared_pid": True,
+                    "kind": kind,
+                    "agent_pid": agent_pid,
+                    "cwd": cwd,
+                    "pid_set": pid_set,
+                    "hook": None,
+                    "suppress_idle_done": False,
+                }
+            )
+            continue
+
+        # Dedicated (non-shared-PID) terminal window: check for multiple sibling interactive agents
+        # (split panes or tabs inside one window) so a blocked pane/tab is never masked by another.
+        outer_agents = _outer_interactive_desc_agents(desc, children, win_pid)
+        if len(outer_agents) > 1:
+            claimed_addrs.add(addr)
+            primary_idx = 0
+            for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents):
+                base = Path(acwd).name if acwd and acwd != home else ""
+                if base and _title_matches_cwd_base(title, base):
+                    primary_idx = idx_a
+                    break
+            for idx_a, (apid, akind, acwd) in enumerate(outer_agents):
+                sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
+                base = Path(acwd).name if acwd and acwd != home else ""
+                is_primary = idx_a == primary_idx
+                pending_rows.append(
                     {
+                        "row_id": f"win:{addr}" if is_primary else f"pane:{addr}:{apid}",
                         "addr": addr,
                         "ws": ws,
-                        "title": title,
+                        "title": title if is_primary else (base or akind.capitalize()),
                         "win_pid": win_pid,
-                        "shared_pid": True,
-                        "kind": prev_kind,
-                        "agent_pid": 0,
-                        "cwd": "",
-                        "pid_set": {win_pid} | {d[0] for d in desc},
+                        "shared_pid": False,
+                        "ambiguous_address": not is_primary,
+                        "kind": akind,
+                        "agent_pid": apid,
+                        "cwd": acwd,
+                        "pid_set": sub_pids,
                         "hook": None,
                         "suppress_idle_done": False,
-                        "live_cnt": live_cnt,
                     }
                 )
             continue
+
+        det = detect_agent_in_window(title, desc)
         if not det:
             continue
 
         kind, agent_pid, cwd = det
-        if shared_pid:
-            shared_claimed[(win_pid, kind)] = shared_claimed.get((win_pid, kind), 0) + 1
         claimed_addrs.add(addr)
         pid_set = {win_pid} | {d[0] for d in desc}
         if agent_pid:
@@ -665,7 +758,7 @@ def collect_terminal_agents(
                 "ws": ws,
                 "title": title,
                 "win_pid": win_pid,
-                "shared_pid": shared_pid,
+                "shared_pid": False,
                 "kind": kind,
                 "agent_pid": agent_pid,
                 "cwd": cwd,
@@ -675,7 +768,7 @@ def collect_terminal_agents(
             }
         )
 
-    # Pass 1b: match unclaimed windows on shared-PID terminals by exact cwd basename before prev_kind fallbacks
+    # Pass 1b: match unclaimed windows on shared-PID terminals by exact cwd basename before spinner/prev_kind
     used_shared_apids: set[int] = set()
     for win_pid, outer_agents in shared_outer_by_pid.items():
         by_kind: dict[str, list[tuple[int, str]]] = {}
@@ -727,6 +820,40 @@ def collect_terminal_agents(
                             "suppress_idle_done": False,
                         }
                     )
+
+    # Pass 1b2: resolve remaining unclaimed braille-spinner windows on shared-PID terminals against
+    # whichever braille-spinning CLI kind (claude or codex) still has unclaimed live interactive processes.
+    for sw in shared_spinner_windows:
+        if sw["addr"] in claimed_addrs:
+            continue
+        win_pid = sw["win_pid"]
+        outer_agents = shared_outer_by_pid.get(win_pid, [])
+        unclaimed_spin_kinds: list[str] = []
+        for cand_kind in ("claude", "codex"):
+            live_k = sum(1 for _p, k, _c in outer_agents if k == cand_kind)
+            if shared_claimed.get((win_pid, cand_kind), 0) < live_k:
+                unclaimed_spin_kinds.append(cand_kind)
+        if not unclaimed_spin_kinds:
+            continue
+        prev_kind = str(prev_lookup.get(f"win:{sw['addr']}", {}).get("kind") or "")
+        chosen_kind = prev_kind if prev_kind in unclaimed_spin_kinds else unclaimed_spin_kinds[0]
+        shared_claimed[(win_pid, chosen_kind)] = shared_claimed.get((win_pid, chosen_kind), 0) + 1
+        claimed_addrs.add(sw["addr"])
+        pending_rows.append(
+            {
+                "addr": sw["addr"],
+                "ws": sw["ws"],
+                "title": sw["title"],
+                "win_pid": win_pid,
+                "shared_pid": True,
+                "kind": chosen_kind,
+                "agent_pid": 0,
+                "cwd": "",
+                "pid_set": sw["pid_set"],
+                "hook": None,
+                "suppress_idle_done": False,
+            }
+        )
 
     # Pass 1c: keep prev_kind fallbacks for remaining unclaimed windows when live CLIs remain
     for fb in shared_fallbacks:
@@ -972,6 +1099,11 @@ def collect_terminal_agents(
             event_ts = 0.0
             if not detail:
                 detail = "Working"
+        elif not is_ambig and has_waiting_title(title):
+            status = "waiting"
+            event_ts = 0.0
+            if not detail:
+                detail = "Action required"
 
         proj = Path(cwd).name if cwd and cwd != home else ""
         subtitle = detail if (status in ("waiting", "error") and detail) else proj
