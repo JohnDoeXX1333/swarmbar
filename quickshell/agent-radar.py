@@ -1352,6 +1352,21 @@ def collect_terminal_agents(
         ]
         group_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == kind}
         stop_at = _recent_stop(hooks, group_pids, now) if kind == "claude" else 0.0
+        # A finish a window already announced (its title went idle, and the row was listed done) must not get
+        # a second row from its hook. Each such window row accounts for one hook.
+        shown_since = sorted(
+            float(prev_lookup[rid].get("status_since", 0) or 0)
+            for rid in (r.get("row_id") or f"win:{r['addr']}" for r in unmatched_rows)
+            if rid in prev_lookup and prev_lookup[rid].get("status") == "done"
+        )
+        shown_idx: set[int] = set()
+        for idx, h in eligible:  # newest hook first
+            if h.get("status") == "done":
+                for pos, since in enumerate(shown_since):
+                    if since >= float(h.get("ts", 0)) - 1.0:
+                        shown_idx.add(idx)
+                        del shown_since[pos]
+                        break
         unbound_done = (
             []
             if all_spinning
@@ -1363,14 +1378,27 @@ def collect_terminal_agents(
                 and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
                 and (
                     (
-                        bool(unbound_wait)
+                        idx not in shown_idx
+                        and bool(unbound_wait)
                         and float(h.get("ts", 0)) >= min_wait_ts - 2.0
                         and (now - float(h.get("ts", 0))) <= 30.0
                     )
                     or not unambiguous_count
-                    or (stop_at and float(h.get("ts", 0)) >= stop_at - 1.0 and (now - float(h.get("ts", 0))) <= 30.0)
-                    or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
-                    or _session_key(kind, h) in unbound_before
+                    or (
+                        idx not in shown_idx
+                        and stop_at
+                        and float(h.get("ts", 0)) >= stop_at - 1.0
+                        and (now - float(h.get("ts", 0))) <= 30.0
+                    )
+                    or (
+                        (
+                            f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
+                            or _session_key(kind, h) in unbound_before
+                        )
+                        # A finish that was already on screen before a background prompt hid it was announced
+                        # then, from its window, so the prompt's row must not announce it again
+                        and not h.get("restored_seen")
+                    )
                 )
             ]
         )
@@ -3047,7 +3075,7 @@ def cmd_hook(event: str) -> None:
                         # The main turn ending or idling leaves a background subagent's prompt open
                         if subagent_asked and not is_subagent_hook and (ev in ("stop", "stopfailure") or status == "idle"):
                             if ev in ("stop", "stopfailure"):
-                                prev["main_over"] = {"status": status, "message": message[:120], "ts": now_ts}
+                                prev["main_over"] = {"status": status, "message": message[:120], "ts": now_ts, "seen": False}
                                 _atomic_write_json(target, prev)
                             return
                     # Preserve an unread 'done' or 'error' record when Claude fires its 60s idle_prompt reminder
@@ -3085,15 +3113,18 @@ def cmd_hook(event: str) -> None:
                 return
             # Background subagents keep reporting after the main turn is interrupted or has ended: their events
             # must not move the point the transcript is read from, nor bring a finished turn back to "working"
-            rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if is_subagent_hook else now_ts
+            # (The 60 s idle reminder is no new turn either, or it would hide an Esc from the transcript check.)
+            keep_turn = is_subagent_hook or status == "idle"
+            rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if keep_turn else now_ts
             if is_subagent_hook:
                 over = prev.get("main_over")
                 if not over and prev.get("status") in ("done", "error"):
-                    over = {"status": prev["status"], "message": prev.get("message", ""), "ts": prev.get("ts", now_ts)}
+                    over = {"status": prev["status"], "message": prev.get("message", ""), "ts": prev.get("ts", now_ts), "seen": True}
                 if over:
                     rec["main_over"] = over
                     if ev in ("posttooluse", "posttoolbatch") and status == "working":
-                        rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]))
+                        rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]),
+                                   restored_seen=bool(over.get("seen")))
             _atomic_write_json(target, rec)
             wrote = True
         finally:

@@ -75,8 +75,8 @@ def make_t3_db(path: Path) -> sqlite3.Connection:
 class FakeTerminal:
     """One terminal process owning a window per session, each running Claude, driven through the real hooks."""
 
-    def __init__(self, root: Path, folders: list[str]) -> None:
-        self.root, self.clock, self.glyph = root, [time.time()], {}
+    def __init__(self, root: Path, folders: list[str], topics: dict[str, str] | None = None) -> None:
+        self.root, self.clock, self.glyph, self.topics = root, [time.time()], {}, topics or {}
         self.children: dict[int, list[int]] = {100: []}
         self.info: dict[int, tuple[str, str, str]] = {}
         self.sessions: dict[str, tuple[int, int, str]] = {}
@@ -112,7 +112,8 @@ class FakeTerminal:
     def clients(self) -> list[dict]:
         # Titles are the session's topic, never its folder, so no window can be matched to a session by name
         return [{"class": "com.mitchellh.ghostty", "address": f"0x{n}", "workspace": {"id": 1}, "pid": 100,
-                 "title": f"{self.glyph[folder]} Topic {folder}"} for n, folder in enumerate(self.sessions)]
+                 "title": f"{self.glyph[folder]} {self.topics.get(folder) or 'Topic ' + folder}"}
+                for n, folder in enumerate(self.sessions)]
 
     def tick(self, seconds: float) -> None:
         self.clock[0] += seconds
@@ -3081,6 +3082,100 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
                     kinds += [x["kind"] for x in snap["nudges"]]
                     self.assertEqual([a["status"] for a in snap["agents"]], ["done"], (dropped_stop, n))
                 self.assertEqual(kinds, [], dropped_stop)
+
+    def test_round24_answered_background_prompt_does_not_announce_a_finish_twice_in_shared_terminals(self) -> None:
+        ask = {"tool_name": "Bash", "agent_id": "a1", "tool_input": {"command": "make"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["app", "web"]) as t:
+            for f in ("app", "web"):
+                t.glyph[f] = "\u2733"
+            t.poll()
+            t.hook("app", "userpromptsubmit")
+            t.glyph["app"] = "\u2802"
+            t.tick(8)
+            t.poll()
+            t.hook("app", "stop")
+            t.glyph["app"] = "\u2733"
+            t.tick(1)
+            self.assertEqual([n["kind"] for n in t.poll()["nudges"]], ["ai"])
+            t.tick(20)
+            t.hook("app", "permissionrequest", **ask)
+            t.tick(1)
+            self.assertEqual([n["kind"] for n in t.poll()["nudges"]], ["critical"])
+            t.tick(5)
+            t.hook("app", "posttooluse", **ask)
+            t.tick(1)
+            snap = t.poll()
+            self.assertEqual([n["kind"] for n in snap["nudges"]], [])
+            self.assertEqual(sorted(a["status"] for a in snap["agents"]).count("done"), 1, snap["agents"])
+
+    def test_round24_background_prompt_after_esc_and_idle_reminder_keeps_the_turn_cancelled(self) -> None:
+        ask = {"tool_name": "Bash", "agent_id": "a1", "tool_input": {"command": "make"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["app"]) as t:
+            t.hook("app", "userpromptsubmit")
+            t.tick(8)
+            t.poll()
+            t.interrupt("app")
+            t.glyph["app"] = "\u2733"
+            t.tick(3)
+            self.assertEqual([a["status"] for a in t.poll()["agents"]], ["idle"])
+            t.tick(60)
+            t.hook("app", "notification", notification_type="idle_prompt", message="Claude is waiting for your input")
+            t.tick(1)
+            t.poll()
+            t.tick(20)
+            t.hook("app", "permissionrequest", **ask)
+            t.tick(1)
+            self.assertEqual([a["status"] for a in t.poll()["agents"]], ["waiting"])
+            t.tick(5)
+            t.hook("app", "posttooluse", **ask)
+            t.tick(1)
+            kinds: list[str] = []
+            for n in range(3):
+                snap = t.poll()  # straight after the event, then again once the title has settled
+                kinds += [x["kind"] for x in snap["nudges"]]
+                self.assertEqual([a["status"] for a in snap["agents"]], ["idle"], (n, "fresh"))
+                t.tick(8)
+                snap = t.poll()
+                kinds += [x["kind"] for x in snap["nudges"]]
+                self.assertEqual([a["status"] for a in snap["agents"]], ["idle"], (n, "settled"))
+                t.hook("app", "posttooluse", tool_name="Read", agent_id="a1", tool_input={"file_path": f"f{n}"})
+                t.tick(1)
+            self.assertEqual(kinds, [])
+
+    def test_round24_a_finish_already_shown_on_its_window_gets_no_second_row(self) -> None:
+        topics = {"alpha": "Fix login bug", "beta": "Refactor parser"}
+        for gap, polled in ((1.5, True), (0.4, True), (0.4, False)):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"], topics) as t:
+                t.glyph.update(alpha="\u2733", beta="\u2733")
+                t.poll()
+                t.hook("alpha", "userpromptsubmit")
+                t.hook("beta", "userpromptsubmit")
+                t.glyph.update(alpha="\u2802", beta="\u2802")
+                t.tick(3)
+                t.poll()
+                t.hook("beta", "stop")
+                t.glyph["beta"] = "\u2733"
+                kinds: list[str] = []
+                if polled:
+                    t.tick(0.5)
+                    kinds += [n["kind"] for n in t.poll()["nudges"]]
+                t.tick(gap)
+                t.hook("alpha", "permissionrequest", tool_name="Bash", tool_input={"command": "make"})
+                t.glyph["alpha"] = "\u2733"
+                t.tick(0.5)
+                snap = t.poll()
+                kinds += [n["kind"] for n in snap["nudges"]]
+                self.assertEqual(sorted(kinds), ["ai", "critical"], (gap, polled))
+                done = [a["id"] for a in snap["agents"] if a["rawStatus"] == "done"]
+                self.assertEqual(len(done), 1, (gap, polled, done))
+                self.assertEqual(snap["counts"]["done"], 1)
+                t.tick(10)
+                for a in t.poll()["agents"]:
+                    if a["rawStatus"] == "done":
+                        ar.cmd_ack(a["id"])
+                t.tick(600)
+                later = t.poll()
+                self.assertEqual(later["counts"]["done"], 0, (gap, polled, later["agents"]))
 
 
 if __name__ == "__main__":
