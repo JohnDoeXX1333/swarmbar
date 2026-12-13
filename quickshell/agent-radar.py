@@ -319,18 +319,19 @@ def get_descendants(
 REJECTION_PREFIXES = ("[Request interrupted by user", "The user doesn't want to proceed")
 
 
-def _interrupt_answer(transcript: str, since: float) -> str:
+def _interrupt_answer(transcript: str, since: float) -> tuple[str, float]:
     """Esc and "No" fire no hook, so read an interrupted turn or a rejected prompt from the transcript.
 
-    Returns "idle" (turn interrupted), "working" (rejected with instructions, or Claude went on) or "".
+    Returns "idle" (turn interrupted), "working" (rejected with instructions, or Claude went on) or "",
+    and when the rejection was recorded.
     """
     try:
         with open(transcript, "rb") as fh:
             fh.seek(max(0, os.fstat(fh.fileno()).st_size - 65536))
             lines = fh.read().splitlines()
     except OSError:
-        return ""
-    answer = ""
+        return "", 0.0
+    answer, at = "", 0.0
     for line in lines:
         try:
             d = json.loads(line)
@@ -343,9 +344,11 @@ def _interrupt_answer(transcript: str, since: float) -> str:
             continue
         if d["type"] == "user" and any(t.startswith(REJECTION_PREFIXES) for t in texts):
             answer = "working" if any("the user said:" in t for t in texts) else "idle"
-        elif answer:
+            at = parse_iso(d.get("timestamp"))
+        # Local commands write user lines and synthetic replies: only a model reply means Claude went on
+        elif answer and d["type"] == "assistant" and (d.get("message") or {}).get("model") != "<synthetic>":
             answer = "working"
-    return answer
+    return answer, at
 
 
 def _squash_cmd(text: str) -> str:
@@ -409,13 +412,14 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             if agent_pid > 1 and live_pids is not None and agent_pid not in live_pids:
                 p.unlink(missing_ok=True)
                 continue
-            # Subagent prompts report their answer through PostToolUse / PostToolBatch instead. An interrupted
-            # turn must not stay "working", or it looks like the live half of a crossed window guess.
+            # Subagent prompts report their answer through PostToolUse / PostToolBatch instead: Claude Code sends the
+            # batch event with the subagent's agent_id on Esc and "No" too (seen on 2.1.346, background and
+            # foreground). An interrupted turn must not stay "working", or it looks like a live busy session.
             status = d.get("status")
             if status in ("waiting", "working") and not d.get("waiting_agent_id") and d.get("transcript_path"):
-                answer = _interrupt_answer(str(d["transcript_path"]), ts)
+                answer, at = _interrupt_answer(str(d["transcript_path"]), ts)
                 if answer and answer != status:
-                    d.update(status=answer, message="", interrupted=answer == "idle")
+                    d.update(status=answer, message="", interrupted=answer == "idle", interrupted_at=at)
             out.append(d)
         except Exception:
             continue
@@ -1337,6 +1341,13 @@ def collect_terminal_agents(
     for win_pid in shared_windows_by_pid:
         rows = [r for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == "claude"]
         term_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == "claude"}
+        # The interrupted session may be in a window no hook could be named for, which must not report it done
+        if any(
+            h.get("interrupted") and now - float(h.get("interrupted_at", 0)) < 15 and int(h.get("agent_pid") or 0) in term_pids
+            for h in hooks
+        ):
+            for row in rows:
+                row["suppress_idle_done"] = True
         for row in rows:
             blocked = row["hook"]
             if not (blocked and blocked.get("status") == "waiting" and has_spinner(row["title"])):
@@ -1673,7 +1684,7 @@ def _collect_t3_agents(
 
         # Exclude rolled_back runs, held queued runs (queueHeld=true), never-started cancelled runs,
         # and silent automatic idle compaction runs (mirrors T3's isSilentShellRun).
-        # Started cancelled runs stay visible so they map to idle rather than resurrecting an older completed/failed run.
+        # Cancelled runs stay visible so they map to idle rather than resurrecting an older completed/failed run.
         msg_role_sql = (
             "prompt.role = 'user'"
             if has_msg_role
@@ -1686,7 +1697,12 @@ def _collect_t3_agents(
             base_sql = (
                 f"{alias}.status != 'rolled_back'"
                 f" AND NOT ({alias}.status = 'queued' AND COALESCE(json_extract({alias}.payload_json, '$.queueHeld'), 0) = 1)"
-                f" AND NOT ({alias}.status = 'cancelled' AND json_extract({alias}.payload_json, '$.startedAt') IS NULL)"
+                f" AND NOT ({alias}.status = 'cancelled' AND json_extract({alias}.payload_json, '$.startedAt') IS NULL"
+                f"   AND {alias}.completed_at IS NOT NULL AND EXISTS ("
+                "     SELECT 1 FROM orchestration_v2_projection_runs earlier"
+                f"     WHERE earlier.thread_id = {alias}.thread_id AND earlier.ordinal < {alias}.ordinal"
+                "       AND earlier.status != 'queued' AND (earlier.completed_at IS NULL"
+                f"         OR julianday(earlier.completed_at) >= julianday({alias}.completed_at))))"
             )
             if has_messages_tbl and has_msg_id:
                 compaction_fail_sql = (
@@ -1810,6 +1826,20 @@ def _collect_t3_agents(
             else "0 AS latest_run_bg_wake,"
         )
 
+        run_stop_sql = (
+            f"""
+              (SELECT EXISTS (
+                 SELECT 1 FROM orchestration_v2_projection_turn_items stop
+                 WHERE stop.thread_id = r.thread_id AND stop.run_id = r.run_id
+                   AND stop.type = 'run_interrupt_request' AND stop.status != 'cancelled')
+               FROM orchestration_v2_projection_runs r
+               WHERE r.thread_id = t.thread_id AND {run_filter_sql}
+               ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS latest_run_stopped,
+            """
+            if has_turn_items_tbl
+            else "0 AS latest_run_stopped,"
+        )
+
         rows = conn.execute(
             f"""
             WITH active_run_threads AS (
@@ -1910,6 +1940,7 @@ def _collect_t3_agents(
                WHERE r.thread_id = t.thread_id AND {run_filter_sql}
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
               {run_bg_wake_sql}
+              {run_stop_sql}
               COALESCE(prc.cnt, 0) AS pending_reqs,
               COALESCE(prc.child_cnt, 0) AS pending_child_reqs,
               COALESCE(prc.cmd_cnt, 0) AS pending_cmd_reqs,
@@ -2103,7 +2134,7 @@ def _collect_t3_agents(
             sub_lbl = "waking after subagent"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = latest_sub_completed_ts or completed_ts or updated_ts
-        elif run_status == "completed" and not settled and completed_ts > min_done_ts:
+        elif run_status == "completed" and not settled and completed_ts > min_done_ts and not r["latest_run_stopped"]:
             status = "done"
             detail = proj
             ref_ts = completed_ts

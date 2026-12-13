@@ -2572,6 +2572,95 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
         self.assertEqual([a["status"] for a in after["agents"]], ["idle"])
         self.assertEqual(after["nudges"], [])
 
+    def test_round20_stopped_follow_ups_are_not_announced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "stop.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT")
+            conn.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, "
+                         "thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT)")
+
+            def thread(tid: str, *runs: tuple) -> None:
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'p1',?,'claude',?,NULL,NULL,'{}')",
+                             (tid, tid, iso_ago(20)))
+                for ordinal, (status, started, ended) in enumerate(runs, 1):
+                    conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?)",
+                                 (f"{tid}-{ordinal}", tid, ordinal, status, iso_ago(started or 90),
+                                  None if ended is None else iso_ago(ended),
+                                  json.dumps({"startedAt": iso_ago(started)} if started else {})))
+
+            # Stop on a follow-up that never started: it is the latest run, not the older result
+            thread("after-done", ("completed", 600, 500), ("cancelled", None, 30))
+            thread("after-fail", ("failed", 600, 500), ("cancelled", None, 30))
+            # A queued prompt cancelled while the earlier run was still going is not the latest run
+            thread("still-busy", ("running", 600, None), ("cancelled", None, 30))
+            thread("outlived", ("completed", 600, 40), ("cancelled", None, 300))
+            # Stopped, yet the provider ended the run as completed
+            thread("stopped", ("completed", 90, 30))
+            thread("stop-withdrawn", ("completed", 90, 30))
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES "
+                         "('a','stopped','stopped-1','run_interrupt_request','completed',?)", (iso_ago(31),))
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES "
+                         "('b','stop-withdrawn','stop-withdrawn-1','run_interrupt_request','cancelled',?)", (iso_ago(31),))
+            conn.commit()
+            conn.close()
+            with mock.patch.object(ar, "T3_DB", db):
+                rows, ok = ar._collect_t3_agents({}, time.time(), {})
+        self.assertTrue(ok)
+        self.assertEqual({a["id"][3:]: a["status"] for a in rows}, {
+            "after-done": "idle", "after-fail": "idle", "still-busy": "working", "outlived": "done",
+            "stopped": "idle", "stop-withdrawn": "done"})
+
+    def test_round20_esc_beside_another_window_and_local_commands_after_esc(self) -> None:
+        def stamp() -> str:
+            return datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        def line(kind: str, text: str, model: str = "claude-sonnet-5-5") -> str:
+            message = {"content": [{"type": "text", "text": text}]}
+            if kind == "assistant":
+                message["model"] = model
+            return json.dumps({"type": kind, "timestamp": stamp(), "message": message}) + "\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "hooks").mkdir()
+            transcript = root / "session.jsonl"
+            transcript.write_text("")
+            clients = [{"class": "com.mitchellh.ghostty", "address": addr, "workspace": {"id": 1}, "pid": 100,
+                        "title": title} for addr, title in (("0xA", "⠂ Fix login bug"), ("0xB", "✳ Review PR"))]
+            children = {100: [101, 103], 101: [102], 103: [104]}
+            info = {101: ("zsh", "zsh", "/home/u/app"), 102: ("claude", "claude", "/home/u/app"),
+                    103: ("zsh", "zsh", "/home/u/web"), 104: ("claude", "claude", "/home/u/web")}
+            paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                     "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p", "ACKED_FILE": root / "p" / "acked.json",
+                     "T3_DB": root / "none.sqlite"}
+            (root / "hooks" / "s.json").write_text(json.dumps({
+                "session_id": "s", "kind": "claude", "status": "working", "ts": time.time() - 20, "message": "Running Read",
+                "cwd": "/home/u/app", "agent_pid": 102, "ancestors": [101, 100], "transcript_path": str(transcript)}))
+            with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                    mock.patch.object(ar, "get_hypr_clients", lambda: (clients, "0xZ", "other", True)), \
+                    mock.patch.object(ar, "scan_proc_tree", lambda: (children, info)), \
+                    mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                ar.build_snapshot(emit_nudges=True)
+                transcript.write_text(line("user", "[Request interrupted by user]"))
+                clients[0]["title"] = "✳ Fix login bug"
+                after = ar.build_snapshot(emit_nudges=True)
+
+                def answered() -> str:
+                    return ar.load_hooks(time.time())[0]["status"]
+
+                for extra in (line("user", "<command-name>/model</command-name>"),
+                              line("user", "<local-command-stdout>ok</local-command-stdout>"),
+                              line("assistant", "No response requested.", "<synthetic>")):
+                    with transcript.open("a") as fh:
+                        fh.write(extra)
+                    self.assertEqual(answered(), "idle", extra)
+                with transcript.open("a") as fh:
+                    fh.write(line("assistant", "Carrying on"))
+                self.assertEqual(answered(), "working")
+        self.assertNotIn("done", [a["status"] for a in after["agents"]])
+        self.assertEqual(after["nudges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
