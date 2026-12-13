@@ -217,8 +217,8 @@ Scope {
 
     function focusAgent(agentId) {
         if (!agentId) return
+        // The helper acks it once the jump worked, and the next snapshot retires its card then
         enqueueAction(["python3", helperPath, "focus", agentId])
-        resolveToast(agentId)
         close()
     }
 

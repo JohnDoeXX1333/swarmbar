@@ -1415,7 +1415,7 @@ def collect_terminal_agents(
                         )
                         # A finish that was already on screen before a background prompt hid it was announced
                         # then, from its window, so the prompt's row must not announce it again
-                        and not h.get("restored_seen")
+                        and idx not in shown_idx
                     )
                 )
             ]
@@ -3093,7 +3093,7 @@ def cmd_hook(event: str) -> None:
                         # The main turn ending or idling leaves a background subagent's prompt open
                         if subagent_asked and not is_subagent_hook and (ev in ("stop", "stopfailure") or status == "idle"):
                             if ev in ("stop", "stopfailure"):
-                                prev["main_over"] = {"status": status, "message": message[:120], "ts": now_ts, "seen": False}
+                                prev["main_over"] = {"status": status, "message": message[:120], "ts": now_ts}
                                 _atomic_write_json(target, prev)
                             return
                     # Preserve an unread 'done' or 'error' record when Claude fires its 60s idle_prompt reminder
@@ -3137,12 +3137,11 @@ def cmd_hook(event: str) -> None:
             if is_subagent_hook:
                 over = prev.get("main_over")
                 if not over and prev.get("status") in ("done", "error"):
-                    over = {"status": prev["status"], "message": prev.get("message", ""), "ts": prev.get("ts", now_ts), "seen": True}
+                    over = {"status": prev["status"], "message": prev.get("message", ""), "ts": prev.get("ts", now_ts)}
                 if over:
                     rec["main_over"] = over
                     if ev in ("posttooluse", "posttoolbatch") and status == "working":
-                        rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]),
-                                   restored_seen=bool(over.get("seen")))
+                        rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]))
             _atomic_write_json(target, rec)
             wrote = True
         finally:

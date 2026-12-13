@@ -3255,6 +3255,7 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
 
     @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
     def test_round25_clear_and_jump_retire_queued_ready_cards(self) -> None:
+        # A jump retires nothing itself: the helper acks it once it worked, and the next snapshot retires the card
         root = Path(__file__).resolve().parent.parent / "quickshell"
         script = r"""
 const fs=require('fs');
@@ -3281,7 +3282,67 @@ console.log(JSON.stringify(out));
         res = subprocess.run(["node", "-e", script, str(root / "AgentsOverlay.qml"), str(root / "NotificationsOverlay.qml")],
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout), {"clear": ["t3:A", "win:0x1"], "jump": ["t3:A"], "moved": ["win:0x1"]})
+        self.assertEqual(json.loads(res.stdout), {"clear": ["t3:A", "win:0x1"], "jump": [], "moved": ["win:0x1"]})
+
+    def test_round26_a_finish_no_poll_saw_is_announced_after_a_background_prompt_is_answered(self) -> None:
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make"}, "agent_id": "sub1"}
+        for same_poll in (True, False):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["a", "b"]) as t:
+                kinds: list[str] = []
+
+                def poll() -> dict:
+                    snap = t.poll()
+                    kinds.extend(n["kind"] for n in snap["nudges"])
+                    return {x["id"]: x["status"] for x in snap["agents"]}
+
+                t.glyph.update(a="\u2733", b="\u2733")
+                poll()
+                t.tick(4)
+                t.hook("a", "userpromptsubmit")
+                t.glyph["a"] = "\u2802"
+                t.tick(4)
+                poll()
+                t.hook("a", "stop")
+                t.glyph["a"] = "\u2733"
+                if not same_poll:
+                    t.tick(2)
+                    poll()
+                t.tick(1)
+                t.hook("a", "permissionrequest", **ask)
+                t.tick(1)
+                poll()
+                t.tick(4)
+                t.hook("a", "posttooluse", **ask)
+                t.tick(2)
+                poll()
+                t.tick(4)
+                rows = poll()
+                self.assertEqual(sorted(kinds), ["ai", "critical"], same_poll)
+                self.assertEqual(sorted(v for v in rows.values() if v != "idle"), ["done"], (same_poll, rows))
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
+    def test_round26_a_jump_that_fails_keeps_the_ready_card(self) -> None:
+        root = Path(__file__).resolve().parent.parent / "quickshell"
+        script = r"""
+const src=require('fs').readFileSync(process.argv[1],'utf8');
+const grab=n=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+const retired=[];
+const api=new Function('retired',`let seenDone={},actionQueue=[],helperPath='h';
+  const agentsScope={agentNudge:(a,b,c,kind,t,id)=>{if(kind==='resolve')retired.push(id)}};
+  function enqueueAction(){}function close(){}
+  ${['resolveToast','focusAgent','retireStale'].map(grab).join('\n')}
+  return {focusAgent,retireStale}`)(retired);
+api.retireStale([{agentId:'t3:A',status:'done',acked:false}]);
+api.focusAgent('t3:A');
+const afterJump=retired.slice();
+api.retireStale([{agentId:'t3:A',status:'done',acked:false}]);  // the jump failed: still unacked
+const afterFailed=retired.slice();
+api.retireStale([]);                                            // the jump worked: acked, so it left the list
+console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
+"""
+        res = subprocess.run(["node", "-e", script, str(root / "AgentsOverlay.qml")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"afterJump": [], "afterFailed": [], "afterAck": ["t3:A"]})
 
 
 if __name__ == "__main__":
