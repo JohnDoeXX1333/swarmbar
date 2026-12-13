@@ -721,6 +721,107 @@ class SwarmbarRegressionTests(unittest.TestCase):
             self.assertEqual(by_id["t3:th-bg"]["status"], "working")
             self.assertIn("background task", by_id["t3:th-bg"]["detail"])
 
+    def test_t3_bg_needs_user_action_unawaited_cmd_fork_auth_refresh_and_cold_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                  provider_thread_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  status TEXT,
+                  updated_at TEXT,
+                  payload_json TEXT NOT NULL
+                );
+                """
+            )
+            # 1. Background task with needsUserAction=true -> MUST be waiting
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-ua', 'p1', 'Sign In Wait', 'antigravity', ?, NULL, NULL, '{}', 'pt-ua')",
+                (iso_ago(30),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-ua', 'th-ua', 1, 'completed', ?, ?)", (iso_ago(60), iso_ago(30)))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-ua', 'th-ua', 'idle', ?, ?)",
+                (iso_ago(30), json.dumps({"pendingBackgroundTasks": [{"taskId": "b1", "kind": "command", "awaited": True, "needsUserAction": True}]})),
+            )
+            # 2. Unawaited dev-server command -> MUST NOT hold completion (done for completed, error for failed)
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-dev', 'p1', 'Dev Server', 'antigravity', ?, NULL, NULL, '{}', 'pt-dev')",
+                (iso_ago(20),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-dev', 'th-dev', 1, 'completed', ?, ?)", (iso_ago(50), iso_ago(20)))
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-dev', 'th-dev', 'idle', ?, ?)",
+                (iso_ago(20), json.dumps({"pendingBackgroundTasks": [{"taskId": "b2", "kind": "command", "description": "npm run dev"}]})),
+            )
+            # 3. Run status 'waiting' without pending request -> MUST be working, not waiting
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-rw', 'p1', 'Checkpoint Wait', 'antigravity', ?, NULL, NULL, '{}', NULL)",
+                (iso_ago(15),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-rw', 'th-rw', 1, 'waiting', ?, NULL)", (iso_ago(15),))
+            # 4. Forked thread approval stays on fork, NOT rolled up onto source thread
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-src', 'p1', 'Source Thread', 'antigravity', ?, NULL, NULL, '{}', NULL)",
+                (iso_ago(100),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-src', 'th-src', 1, 'completed', ?, ?)", (iso_ago(120), iso_ago(100)))
+            fork_payload = json.dumps({"lineage": {"parentThreadId": "th-src", "rootThreadId": "th-src", "relationshipToParent": "fork"}})
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-fork', 'p1', 'Forked Thread', 'antigravity', ?, NULL, NULL, ?, NULL)",
+                (iso_ago(10), fork_payload),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-fork', 'th-fork', 1, 'running', ?, NULL)", (iso_ago(10),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-fork', 'th-fork', 'command', 'pending', ?)", (iso_ago(5),))
+            # 5. Pending auth_refresh request MUST NOT mark thread waiting
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-auth', 'p1', 'Auth Refresh', 'antigravity', ?, NULL, NULL, '{}', NULL)",
+                (iso_ago(12),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-auth', 'th-auth', 1, 'running', ?, NULL)", (iso_ago(12),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-auth', 'th-auth', 'auth_refresh', 'pending', ?)", (iso_ago(5),))
+            # 6. 20-minute-old completion: idle on cold start Poll 1 AND MUST stay idle on Poll 2
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES ('th-old20', 'p1', 'Old 20m Done', 'antigravity', ?, NULL, NULL, '{}', NULL)",
+                (iso_ago(1200),),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-old20', 'th-old20', 1, 'completed', ?, ?)", (iso_ago(1300), iso_ago(1200)))
+            conn.commit()
+            conn.close()
+
+            with (
+                mock.patch.object(ar, "T3_DB", db),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                snap1 = ar.build_snapshot(emit_nudges=True)
+                by1 = {a["id"]: a for a in snap1["agents"]}
+                self.assertEqual(by1["t3:th-ua"]["status"], "waiting")
+                self.assertEqual(by1["t3:th-dev"]["status"], "done")
+                self.assertEqual(by1["t3:th-rw"]["status"], "working")
+                self.assertEqual(by1["t3:th-fork"]["status"], "waiting")
+                self.assertEqual(by1["t3:th-src"]["status"], "done")
+                self.assertEqual(by1["t3:th-auth"]["status"], "working")
+                self.assertEqual(by1["t3:th-old20"]["status"], "idle")
+
+                # Poll 2 after cold start: 20m-old completion MUST stay idle (no Ready resurgence or recall)
+                snap2 = ar.build_snapshot(emit_nudges=True)
+                by2 = {a["id"]: a for a in snap2["agents"]}
+                self.assertEqual(by2["t3:th-old20"]["status"], "idle")
+                self.assertEqual(snap2["nudges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

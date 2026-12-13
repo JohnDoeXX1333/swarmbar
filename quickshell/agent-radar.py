@@ -657,6 +657,7 @@ def _collect_t3_agents(
     now: float,
     acked_map: dict[str, float],
     is_cold_start: bool = False,
+    boot_ts: float = 0.0,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not T3_DB.exists():
         return [], True
@@ -700,6 +701,7 @@ def _collect_t3_agents(
         has_req_created = "created_at" in req_cols
         req_kind_cmd_sql = "SUM(CASE WHEN req.kind = 'command' THEN 1 ELSE 0 END)" if has_req_kind else "COUNT(*)"
         req_kind_inp_sql = "SUM(CASE WHEN req.kind = 'user_input' THEN 1 ELSE 0 END)" if has_req_kind else "0"
+        req_exclude_auth_sql = "AND COALESCE(req.kind, '') != 'auth_refresh'" if has_req_kind else ""
         req_since_sql = "MIN(req.created_at)" if has_req_created else "NULL"
 
         recent_120_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
@@ -765,21 +767,34 @@ def _collect_t3_agents(
         pending_bg_cte = (
             """
             pending_bg_tasks AS (
-              SELECT COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id) AS thread_id,
-                     SUM(COALESCE(json_array_length(pt.payload_json, '$.pendingBackgroundTasks'), 0)) AS bg_cnt
+              SELECT CASE WHEN json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                          THEN COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id)
+                          ELSE t2.thread_id END AS thread_id,
+                     SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.awaited'), 0) = 1
+                                OR COALESCE(json_extract(bt.value, '$.kind'), '') IN ('subagent', 'background_task')
+                              THEN 1 ELSE 0 END) AS holding_bg_cnt,
+                     SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
+                              THEN 1 ELSE 0 END) AS user_action_bg_cnt,
+                     SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
+                               AND json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                              THEN 1 ELSE 0 END) AS child_user_action_cnt
               FROM orchestration_v2_projection_threads t2
               JOIN orchestration_v2_projection_provider_threads pt
                 ON pt.provider_thread_id = t2.active_provider_thread_id
                AND pt.thread_id = t2.thread_id
+              JOIN json_each(pt.payload_json, '$.pendingBackgroundTasks') AS bt
               WHERE t2.deleted_at IS NULL AND t2.archived_at IS NULL
-                AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
-              GROUP BY COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id)
+                AND json_type(pt.payload_json, '$.pendingBackgroundTasks') = 'array'
+              GROUP BY CASE WHEN json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                            THEN COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id)
+                            ELSE t2.thread_id END
+              HAVING holding_bg_cnt > 0 OR user_action_bg_cnt > 0
             ),
             """
             if has_active_pt_col
             else """
             pending_bg_tasks AS (
-              SELECT NULL AS thread_id, 0 AS bg_cnt WHERE 0
+              SELECT NULL AS thread_id, 0 AS holding_bg_cnt, 0 AS user_action_bg_cnt, 0 AS child_user_action_cnt WHERE 0
             ),
             """
         )
@@ -816,17 +831,24 @@ def _collect_t3_agents(
             {pending_outbox_cte}
             {pending_bg_cte}
             pending_req_counts AS (
-              SELECT COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) AS thread_id,
+              SELECT CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                          THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
+                          ELSE req.thread_id END AS thread_id,
                      COUNT(*) AS cnt,
-                     SUM(CASE WHEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) != req.thread_id THEN 1 ELSE 0 END) AS child_cnt,
+                     SUM(CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                               AND COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) != req.thread_id
+                              THEN 1 ELSE 0 END) AS child_cnt,
                      {req_kind_cmd_sql} AS cmd_cnt,
                      {req_kind_inp_sql} AS input_cnt,
                      {req_since_sql} AS pending_since
               FROM orchestration_v2_projection_runtime_requests req
               LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = req.thread_id
               WHERE req.status = 'pending'
+                {req_exclude_auth_sql}
                 AND (rt.thread_id IS NULL OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL))
-              GROUP BY COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
+              GROUP BY CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                            THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
+                            ELSE req.thread_id END
             ),
             candidate_ids AS (
               SELECT thread_id FROM active_run_threads
@@ -876,7 +898,9 @@ def _collect_t3_agents(
               COALESCE(ws.waking_cnt, 0) AS waking_children,
               ws.latest_sub_completed AS latest_sub_completed,
               COALESCE(pot.cnt, 0) AS pending_outbox,
-              COALESCE(pbg.bg_cnt, 0) AS pending_bg,
+              COALESCE(pbg.holding_bg_cnt, 0) AS pending_bg,
+              COALESCE(pbg.user_action_bg_cnt, 0) AS user_action_bg,
+              COALESCE(pbg.child_user_action_cnt, 0) AS child_user_action_bg,
               json_extract(t.payload_json, '$.settledAt') AS settled_at
             FROM candidate_ids cid
             JOIN orchestration_v2_projection_threads t ON t.thread_id = cid.thread_id
@@ -897,6 +921,9 @@ def _collect_t3_agents(
         return [], False
 
     done_window = COLD_START_DONE_WINDOW_SEC if is_cold_start else DONE_RECENT_WINDOW_SEC
+    min_done_ts = now - done_window
+    if boot_ts > 0:
+        min_done_ts = max(min_done_ts, boot_ts - COLD_START_DONE_WINDOW_SEC)
     unacked_done_count = 0
     idle_t3_count = 0
 
@@ -911,6 +938,8 @@ def _collect_t3_agents(
         waking_children = int(r["waking_children"] or 0)
         pending_outbox = int(r["pending_outbox"] or 0)
         pending_bg = int(r["pending_bg"] or 0)
+        user_action_bg = int(r["user_action_bg"] or 0)
+        child_user_action_bg = int(r["child_user_action_bg"] or 0)
         latest_sub_completed_ts = parse_iso(r["latest_sub_completed"])
         updated_ts = parse_iso(r["updated_at"])
         run_completed_ts = parse_iso(r["run_completed"])
@@ -935,7 +964,7 @@ def _collect_t3_agents(
         )
         sub_waking = (waking_children > 0) or (pending_outbox > 0) or recent_sub_handoff
 
-        if pending_reqs > 0 or run_status == "waiting":
+        if pending_reqs > 0 or user_action_bg > 0:
             status = "waiting"
             if pending_reqs > 0:
                 from_child = pending_child_reqs >= pending_reqs
@@ -945,11 +974,13 @@ def _collect_t3_agents(
                     detail = "Subagent needs approval"
                 else:
                     detail = f"{pending_reqs} pending approval"
+                ref_ts = pending_since_ts or updated_ts
             else:
-                detail = "Needs input"
-            ref_ts = pending_since_ts or updated_ts
+                from_child_bg = child_user_action_bg >= user_action_bg
+                detail = "Subagent needs your action" if from_child_bg else "Needs your action"
+                ref_ts = updated_ts
             event_ts = ref_ts
-        elif run_status in ("running", "starting", "preparing", "queued"):
+        elif run_status in ("running", "starting", "preparing", "queued", "waiting"):
             status = "working"
             if active_children > 0:
                 sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
@@ -979,7 +1010,7 @@ def _collect_t3_agents(
             detail = f"{proj} · Run failed" if proj else "Run failed"
             ref_ts = run_completed_ts or created_ts
             event_ts = ref_ts
-        elif run_status == "completed" and not settled and (now - completed_ts) < done_window:
+        elif run_status == "completed" and not settled and completed_ts > min_done_ts:
             # Do not let already-acked threads consume one of the 5 fresh ready slots
             already_acked = acked_map.get(aid, 0.0) >= completed_ts
             if not already_acked:
@@ -1104,6 +1135,7 @@ def _collect_all_raw(
     acked_map: dict[str, float],
     is_cold_start: bool,
     prev_map: dict[str, Any] | None = None,
+    boot_ts: float = 0.0,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, bool], str, str]:
     clients, active_addr, active_title, hypr_ok = get_hypr_clients()
     children, info = scan_proc_tree()
@@ -1111,7 +1143,9 @@ def _collect_all_raw(
     hooks = load_hooks(now, live_pids=live_pids)
 
     term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now, prev_map=prev_map)
-    t3_agents, t3_ok = _collect_t3_agents(special_wins["t3"], now, acked_map, is_cold_start=is_cold_start)
+    t3_agents, t3_ok = _collect_t3_agents(
+        special_wins["t3"], now, acked_map, is_cold_start=is_cold_start, boot_ts=boot_ts
+    )
     herdr_agents, herdr_ok = _collect_herdr_agents(special_wins["herdr"], now)
 
     by_source = {
@@ -1141,11 +1175,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
     collected_at = time.time()
     pre_acked = load_acked(collected_at)
     is_cold_start = not STATE_FILE.exists()
-    pre_prev_map: dict[str, Any] = load_state().get("agents", {}) if not is_cold_start else {}
+    pre_state = load_state() if not is_cold_start else {}
+    pre_prev_map: dict[str, Any] = pre_state.get("agents", {}) if isinstance(pre_state, dict) else {}
+    pre_boot_ts = float(pre_state.get("boot_ts", 0) or 0) if isinstance(pre_state, dict) else 0.0
 
     # Collect external sources outside the state lock so I/O never blocks ack/focus
     try:
-        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start, pre_prev_map)
+        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start, pre_prev_map, pre_boot_ts)
     except TypeError:
         collected = _collect_all_raw(collected_at, pre_acked, is_cold_start)  # type: ignore[call-arg]
     if len(collected) == 4:
@@ -1249,6 +1285,12 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             )
 
             prev_status_since = status_since
+            stale_repromote = (
+                prev_st == "idle"
+                and st == "done"
+                and not same_status_new_episode
+                and float(a.get("updatedAt", 0) or 0) <= prev_status_since + 1.0
+            )
             if st != prev_st or not status_since or same_status_new_episode:
                 if same_status_new_episode:
                     status_since = max(event_ts, now)
@@ -1257,13 +1299,18 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     if acked_map.get(aid, 0.0) < status_since and aid in acked_map:
                         del acked_map[aid]
                         acked_dirty = True
+                elif stale_repromote:
+                    status_since = event_ts if event_ts > 0 else (prev_status_since or now)
                 elif not prev_st and a.get("updatedAt"):
                     status_since = float(a["updatedAt"])
                 else:
                     status_since = now
                 last_nudged = 0.0
                 renudge_count = 0
-                live_alert = bool(prev_st and st in ("waiting", "done", "error")) or (st == "waiting")
+                if stale_repromote:
+                    live_alert = False
+                else:
+                    live_alert = bool(prev_st and st in ("waiting", "done", "error")) or (st == "waiting")
                 if st != acked_status and acked_at < status_since:
                     acked_status = ""
                     acked_at = 0.0
@@ -1404,6 +1451,8 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
 
         if emit_nudges and not stale_commit:
             prev_counts = state.get("last_counts", {})
+            if not float(state.get("boot_ts", 0) or 0):
+                state["boot_ts"] = collected_at
             state["agents"] = new_map
             state["last_counts"] = counts
             state["last_source_agents"] = next_source_cache
