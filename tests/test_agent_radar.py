@@ -2484,6 +2484,94 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout), {"arrivedPaused": True, "shownFirst": True, "onScreen": True, "capped": 10, "newest": True})
 
+    def test_round19_spinning_window_cannot_hide_a_blocked_session(self) -> None:
+        now = time.time()
+
+        def win(addr: str, title: str, pid: int) -> dict:
+            return {"class": "com.mitchellh.ghostty", "address": addr, "workspace": {"id": 1}, "title": title, "pid": pid}
+
+        def hook(status: str, apid: int, cwd: str, age: float, message: str = "") -> dict:
+            return {"kind": "claude", "status": status, "ts": now - age, "message": message, "cwd": cwd,
+                    "agent_pid": apid, "ancestors": [apid - 1, 100]}
+
+        def collect(titles: list[str], sessions: list[str], hooks: list[dict], extra_shells: tuple = ()) -> dict:
+            children = {100: []}
+            info: dict = {}
+            for n, cwd in enumerate(sessions):
+                shell, apid = 101 + 2 * n, 102 + 2 * n
+                children[100].append(shell)
+                children[shell] = [apid]
+                info[shell], info[apid] = ("zsh", "zsh", cwd), ("claude", "claude", cwd)
+            for pid, cwd in extra_shells:
+                children[100].append(pid)
+                info[pid] = ("zsh", "zsh", cwd)
+            windows = [win(f"0x{n}", title, 100) for n, title in enumerate(titles)]
+            agents, _ = ar.collect_terminal_agents(windows, children, info, hooks, now)
+            return {a["id"]: a["status"] for a in agents}
+
+        def waiting(result: dict) -> list[str]:
+            return [i for i, st in result.items() if st == "waiting"]
+
+        # Two windows, the busy session's hook only just refreshed by a tool call
+        for age in (2, 5):
+            res = collect(["⠂ Update docs for v2", "✳ Review PR"], ["/home/u/api", "/home/u/docs"],
+                          [hook("waiting", 104, "/home/u/docs", 1), hook("working", 102, "/home/u/api", age, "Running Read")])
+            self.assertEqual(res, {"win:0x0": "working", "win:0x1": "waiting"}, age)
+
+        # Three windows: the only idle title names a busy session, so both spinners stay unmatched
+        res = collect(["⠂ Fix flaky test", "⠂ Write tests", "✳ Update delta docs"],
+                      ["/p/delta", "/p/gamma", "/p/alpha"],
+                      [hook("working", 102, "/p/delta", 2, "Running Read"), hook("working", 104, "/p/gamma", 2, "Running Read"),
+                       hook("waiting", 106, "/p/alpha", 30)])
+        self.assertEqual(waiting(res), ["hook:claude:106"])
+
+        # The idle window holds a finished session while the busy one, named by nothing, has no window left
+        res = collect(["⠂ Update docs for v2", "✳ api cleanup", "✳ Notes"], ["/p/web", "/p/api", "/p/docs"],
+                      [hook("working", 102, "/p/web", 3, "Running Read"), hook("done", 104, "/p/api", 40),
+                       hook("waiting", 106, "/p/docs", 5)])
+        self.assertEqual(len(waiting(res)), 1, res)
+
+        # One window with two tabs: the visible busy title names the hidden blocked session's folder
+        children = {500: [501, 503], 501: [502], 503: [504]}
+        info = {501: ("zsh", "zsh", "/home/u/docs"), 502: ("claude", "claude", "/home/u/docs"),
+                503: ("zsh", "zsh", "/home/u/api"), 504: ("claude", "claude", "/home/u/api")}
+        tabs = [{"kind": "claude", "status": status, "ts": now - 3, "message": message, "cwd": cwd,
+                 "agent_pid": apid, "ancestors": [apid - 1, 500]}
+                for status, apid, cwd, message in (("waiting", 502, "/home/u/docs", ""),
+                                                   ("working", 504, "/home/u/api", "Running Read"))]
+        clients = [{"class": "kitty", "address": "0xA", "workspace": {"id": 1}, "title": "⠂ Update docs for v2", "pid": 500}]
+        agents, _ = ar.collect_terminal_agents(clients, children, info, tabs, now)
+        self.assertEqual({a["agentPid"]: a["status"] for a in agents}, {502: "waiting", 504: "working"})
+
+    def test_round19_interrupted_turn_is_not_announced_as_done(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "hooks").mkdir()
+            transcript = root / "session.jsonl"
+            transcript.write_text("")
+            client = {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "pid": 100,
+                      "title": "⠂ topic"}
+            info = {101: ("zsh", "zsh", "/home/u/app"), 102: ("claude", "claude", "/home/u/app")}
+            paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                     "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p", "ACKED_FILE": root / "p" / "acked.json",
+                     "T3_DB": root / "none.sqlite"}
+            (root / "hooks" / "s.json").write_text(json.dumps({
+                "session_id": "s", "kind": "claude", "status": "working", "ts": time.time() - 20, "message": "Running Read",
+                "cwd": "/home/u/app", "agent_pid": 102, "ancestors": [101, 100], "transcript_path": str(transcript)}))
+            with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                    mock.patch.object(ar, "get_hypr_clients", lambda: ([client], "0xZ", "other", True)), \
+                    mock.patch.object(ar, "scan_proc_tree", lambda: ({100: [101], 101: [102]}, info)), \
+                    mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                first = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual([a["status"] for a in first["agents"]], ["working"])
+                stamp = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                transcript.write_text(json.dumps({"type": "user", "timestamp": stamp, "message": {"content": [
+                    {"type": "text", "text": "[Request interrupted by user]"}]}}) + "\n")
+                client["title"] = "✳ topic"
+                after = ar.build_snapshot(emit_nudges=True)
+        self.assertEqual([a["status"] for a in after["agents"]], ["idle"])
+        self.assertEqual(after["nudges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

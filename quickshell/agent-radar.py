@@ -415,7 +415,7 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             if status in ("waiting", "working") and not d.get("waiting_agent_id") and d.get("transcript_path"):
                 answer = _interrupt_answer(str(d["transcript_path"]), ts)
                 if answer and answer != status:
-                    d.update(status=answer, message="")
+                    d.update(status=answer, message="", interrupted=answer == "idle")
             out.append(d)
         except Exception:
             continue
@@ -716,6 +716,12 @@ def _thread_owners(conn: Any) -> dict[str, str]:
     return owners
 
 
+def _is_busy_hook(h: dict[str, Any], now: float) -> bool:
+    """Surely working: a prompt submitted a moment ago can still sit under an idle title."""
+    age = now - float(h.get("ts", 0))
+    return h.get("status") == "working" and age < 1800 and (age > 1.5 or str(h.get("message") or "").startswith("Running "))
+
+
 def _wait_owner_sql(alias: str, own_id: str) -> str:
     return f"COALESCE(swarm_owner({alias}.thread_id), {own_id})"
 
@@ -777,6 +783,29 @@ def _hook_pids(h: dict[str, Any]) -> set[int]:
 
 
 # Collectors
+
+def _unbound_hook_row(kind: str, h: dict[str, Any], anchor: dict[str, Any], home: str, idx: int = 0) -> dict[str, Any]:
+    """Row for a waiting or finished session that no window can be named for."""
+    h_ts = float(h.get("ts", 0))
+    h_cwd = h.get("cwd") or ""
+    proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
+    status = "waiting" if h.get("status") == "waiting" else "done"
+    return {
+        "id": f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}",
+        "source": "terminal",
+        "kind": kind,
+        "title": proj or f"{kind.capitalize()} session",
+        "project": proj,
+        "status": status,
+        "detail": (h.get("message") or "Needs approval") if status == "waiting" else proj,
+        "workspace": anchor["ws"],
+        "address": anchor.get("address") or anchor.get("addr"),
+        "ambiguousAddress": True,
+        "threadId": "",
+        "updatedAt": h_ts,
+        "eventTs": h_ts,
+    }
+
 
 def collect_terminal_agents(
     clients: list[dict[str, Any]],
@@ -1244,7 +1273,11 @@ def collect_terminal_agents(
 
         # 2c. Surface any remaining unbound waiting hooks (and sibling done hooks when waiting or extra
         #     untitled CLIs exist), even when all titled windows in group_rows already bound in 2a.
-        #     Skip only when every unmatched window is actively spinning and no extra untitled CLI exists.
+        #     Skip only when spinners leave no window for them and no extra untitled CLI exists: a blocked
+        #     session's own window never spins.
+        every_window_spins = unambiguous_count and all(
+            has_spinner(r["title"]) for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == kind
+        )
         all_spinning = (
             unambiguous_count
             and bool(unmatched_rows)
@@ -1252,7 +1285,7 @@ def collect_terminal_agents(
         )
         unbound_wait = (
             []
-            if all_spinning
+            if every_window_spins
             else [
                 (idx, h)
                 for idx, h in eligible
@@ -1295,68 +1328,54 @@ def collect_terminal_agents(
                     urow["suppress_idle_done"] = True
             unclaimed_wins = [w for w in shared_windows_by_pid.get(win_pid, []) if w["addr"] not in claimed_addrs]
             anchor = unmatched_rows[0] if unmatched_rows else (unclaimed_wins[0] if unclaimed_wins else group_rows[0])
-            for idx, h in unbound_wait:
+            for idx, h in unbound_wait + unbound_done:
                 used_hooks.add(idx)
-                h_ts = float(h.get("ts", 0))
-                h_cwd = h.get("cwd") or ""
-                h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
-                h_msg = h.get("message") or "Needs approval"
-                unbound_waiting_agents.append(
-                    {
-                        "id": f"hook:{kind}:{h_pid}",
-                        "source": "terminal",
-                        "kind": kind,
-                        "title": h_proj or f"{kind.capitalize()} session",
-                        "project": h_proj,
-                        "status": "waiting",
-                        "detail": h_msg,
-                        "workspace": anchor["ws"],
-                        "address": anchor["addr"],
-                        "ambiguousAddress": True,
-                        "threadId": "",
-                        "updatedAt": h_ts,
-                        "eventTs": h_ts,
-                    }
-                )
-            for idx, h in unbound_done:
-                used_hooks.add(idx)
-                h_ts = float(h.get("ts", 0))
-                h_cwd = h.get("cwd") or ""
-                h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
-                unbound_waiting_agents.append(
-                    {
-                        "id": f"hook:{kind}:{h_pid}",
-                        "source": "terminal",
-                        "kind": kind,
-                        "title": h_proj or f"{kind.capitalize()} session",
-                        "project": h_proj,
-                        "status": "done",
-                        "detail": h_proj,
-                        "workspace": anchor["ws"],
-                        "address": anchor["addr"],
-                        "ambiguousAddress": True,
-                        "threadId": "",
-                        "updatedAt": h_ts,
-                        "eventTs": h_ts,
-                    }
-                )
+                unbound_waiting_agents.append(_unbound_hook_row(kind, h, anchor, home, idx))
 
-    # A blocked hook under a spinner next to a busy hook under an idle '✳' means two title guesses are
-    # crossed: Claude titles are topic summaries, so a folder name in one proves little. Swap them back.
+    # A spinner means a busy session, and titles alone say little about whose: a blocked session may keep a
+    # spinning window (approved and running) only when every busy session in that terminal has its own.
     for win_pid in shared_windows_by_pid:
-        bound = [r for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == "claude" and r["hook"]]
-        blocked = [r for r in bound if r["hook"].get("status") == "waiting" and has_spinner(r["title"])]
-        stalled = [
-            r for r in bound
-            if r["hook"].get("status") == "working"
-            and r["title"].lstrip().startswith("✳")
-            and now - float(r["hook"].get("ts", 0)) > 6
-        ]
-        for one, two in zip(blocked, stalled):
-            for key in ("hook", "cwd", "agent_pid", "pid_set"):
-                one[key], two[key] = two.get(key), one.get(key)
+        rows = [r for r in pending_rows if r["win_pid"] == win_pid and r["kind"] == "claude"]
+        term_pids = {p for p, k, _c in shared_outer_by_pid.get(win_pid, []) if k == "claude"}
+        for row in rows:
+            blocked = row["hook"]
+            if not (blocked and blocked.get("status") == "waiting" and has_spinner(row["title"])):
+                continue
+            spinning_hooks = [r["hook"] for r in rows if r["hook"] and has_spinner(r["title"])]
+            owner = next(
+                (
+                    h for _i, h in ordered_hooks
+                    if int(h.get("agent_pid") or 0) in term_pids and _is_busy_hook(h, now)
+                    and all(h is not x for x in spinning_hooks)
+                ),
+                None,
+            )
+            if owner is None:
+                break
+            host = next((r for r in rows if r["hook"] is owner), None) or next(
+                (r for r in rows if not r["hook"] and not has_spinner(r["title"])), None
+            )
+            if host is not None:
+                for key in ("hook", "cwd", "agent_pid", "pid_set"):
+                    row[key], host[key] = host.get(key), row.get(key)
+            else:
+                unbound_waiting_agents.append(_unbound_hook_row("claude", blocked, row, home))
+            if row["hook"] is not owner:
+                row["hook"] = owner
+                row["cwd"] = owner.get("cwd") or row["cwd"]
+                row["agent_pid"] = int(owner.get("agent_pid") or 0)
+
+    # With several panes in one window, a spinning title may belong to a busy pane rather than the blocked
+    # one whose folder it happens to name
+    for row in pending_rows:
+        if row["shared_pid"] or row.get("ambiguous_address") or row["kind"] != "claude" or not row["hook"]:
+            continue
+        if row["hook"].get("status") == "waiting" and has_spinner(row["title"]) and any(
+            r is not row and r["addr"] == row["addr"] and r["hook"] and _is_busy_hook(r["hook"], now)
+            for r in pending_rows
+        ):
+            base = Path(row["cwd"]).name if row["cwd"] and row["cwd"] != home else ""
+            row["title"], row["ambiguous_address"] = base or "Claude", True
 
     for row in pending_rows:
         addr = row["addr"]
@@ -1437,7 +1456,8 @@ def collect_terminal_agents(
                 "threadId": "",
                 "updatedAt": updated_at,
                 "eventTs": event_ts,
-                "suppressIdleDone": bool(row.get("suppress_idle_done") or is_ambig),
+                # Work the user cancelled with Esc or "No" is not something to announce as done
+                "suppressIdleDone": bool(row.get("suppress_idle_done") or is_ambig or (hook or {}).get("interrupted")),
             }
         )
 
