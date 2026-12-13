@@ -1819,6 +1819,165 @@ class SwarmbarRegressionTests(unittest.TestCase):
         self.assertEqual(by_u["hook:claude:3212"]["status"], "waiting")
         self.assertEqual(by_u["hook:claude:3212"]["workspace"], 3)
 
+    def test_round12_same_repo_tabs_tab_switch_herdr_idle_outage_and_shared_done_linger(self) -> None:
+        now = time.time()
+        # 1. Two Claude tabs in the SAME repo (/home/dev/swarmbar): title naming repo is ambiguous,
+        #    so tab B's spinner MUST NOT hide tab A's waiting hook and tab B's '✳' MUST NOT flip A to idle.
+        ch_sr = {4000: [4001, 4002]}
+        inf_sr = {
+            4000: ("ghostty", "ghostty", "/tmp"),
+            4001: ("claude", "/usr/bin/claude", "/home/dev/swarmbar"),
+            4002: ("claude", "/usr/bin/claude", "/home/dev/swarmbar"),
+        }
+        c_sr_spin = [{"class": "com.mitchellh.ghostty", "address": "0xS", "workspace": {"id": 1}, "title": "⠂ Refactor swarmbar collector", "pid": 4000}]
+        h_sr_wait = [
+            {"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Approve", "cwd": "/home/dev/swarmbar", "agent_pid": 4001, "ancestors": [4001, 4000]},
+            {"kind": "claude", "status": "working", "ts": now - 4, "message": "Run", "cwd": "/home/dev/swarmbar", "agent_pid": 4002, "ancestors": [4002, 4000]},
+        ]
+        ag_sr, _ = ar.collect_terminal_agents(c_sr_spin, ch_sr, inf_sr, h_sr_wait, now)
+        by_sr = {a["id"]: a for a in ag_sr}
+        self.assertEqual(by_sr["pane:0xS:4001"]["status"], "waiting")
+        self.assertTrue(by_sr["pane:0xS:4001"]["ambiguousAddress"])
+
+        # 2. Tab switch for hookless Codex in multi-tab window MUST NOT trigger false working->idle->done
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ch_cx = {4100: [4101, 4102]}
+            inf_cx = {
+                4100: ("ghostty", "ghostty", "/tmp"),
+                4101: ("codex", "/usr/bin/codex", "/home/dev/swarmbar"),
+                4102: ("codex", "/usr/bin/codex", "/home/dev/other"),
+            }
+            c_cx1 = [{"class": "com.mitchellh.ghostty", "address": "0xC", "workspace": {"id": 1}, "title": "⠂ swarmbar", "pid": 4100}]
+            c_cx2 = [{"class": "com.mitchellh.ghostty", "address": "0xC", "workspace": {"id": 1}, "title": "notes", "pid": 4100}]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "scan_proc_tree", return_value=(ch_cx, inf_cx)),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c_cx1, "", "", True)):
+                    cx1 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual({a["id"]: a["status"] for a in cx1["agents"]}["pane:0xC:4101"], "working")
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c_cx2, "", "", True)):
+                    cx2 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual({a["id"]: a["status"] for a in cx2["agents"]}["pane:0xC:4101"], "idle")
+                self.assertEqual(cx2["nudges"], [])
+
+        # 3. Herdr: working->idle stays idle (no false Done), done->idle stays idle, and >30s outage keeps ack
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t_cur = [now]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "signal_waybar"),
+                mock.patch.object(ar.time, "time", side_effect=lambda: t_cur[0]),
+            ):
+                with mock.patch.object(ar.subprocess, "check_output", return_value="PANE KIND STATUS TITLE\nw1:p1 claude working Task\n"):
+                    ar.build_snapshot(emit_nudges=True)
+                t_cur[0] += 5
+                # working -> idle (already seen in Herdr) MUST stay idle with no Done nudge
+                with mock.patch.object(ar.subprocess, "check_output", return_value="PANE KIND STATUS TITLE\nw1:p1 claude idle Task\n"):
+                    h2 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(h2["agents"][0]["status"], "idle")
+                self.assertEqual(h2["nudges"], [])
+
+                # idle -> done -> ack -> 40s outage -> recovery still done MUST stay acked/idle with no re-toast
+                t_cur[0] += 5
+                with mock.patch.object(ar.subprocess, "check_output", return_value="PANE KIND STATUS TITLE\nw1:p1 claude done Task\n"):
+                    h3 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(h3["agents"][0]["status"], "done")
+                self.assertEqual(len(h3["nudges"]), 1)
+                ar.cmd_ack("herdr:w1:p1")
+                t_cur[0] += 45
+                with mock.patch.object(ar.subprocess, "check_output", side_effect=RuntimeError("timeout")):
+                    h_out = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(h_out["agents"], [])
+                t_cur[0] += 5
+                with mock.patch.object(ar.subprocess, "check_output", return_value="PANE KIND STATUS TITLE\nw1:p1 claude done Task\n"):
+                    h_rec = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(h_rec["agents"][0]["status"], "idle")
+                self.assertTrue(h_rec["agents"][0]["acked"])
+                self.assertEqual(h_rec["nudges"], [])
+
+        # 4. Shared-PID: old acked completion (600s ago) MUST NOT resurface when sibling blocks,
+        #    AND lingering unbound done row MUST NOT suppress subsequent sibling completions after approval!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t_cur = [now]
+            ch_3 = {4200: [4201, 4202, 4203]}
+            inf_3 = {
+                4200: ("ghostty", "ghostty", "/tmp"),
+                4201: ("claude", "/usr/bin/claude", "/home/u/p1"),
+                4202: ("claude", "/usr/bin/claude", "/home/u/p2"),
+                4203: ("claude", "/usr/bin/claude", "/home/u/p3"),
+            }
+            def mk_wins(t0, t1, t2):
+                return [
+                    {"class": "com.mitchellh.ghostty", "address": "0xw0", "workspace": {"id": 1}, "title": t0, "pid": 4200},
+                    {"class": "com.mitchellh.ghostty", "address": "0xw1", "workspace": {"id": 1}, "title": t1, "pid": 4200},
+                    {"class": "com.mitchellh.ghostty", "address": "0xw2", "workspace": {"id": 1}, "title": t2, "pid": 4200},
+                ]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "scan_proc_tree", return_value=(ch_3, inf_3)),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+                mock.patch.object(ar.time, "time", side_effect=lambda: t_cur[0]),
+            ):
+                # P2 finished 600s ago and was acked; P1 blocks now -> P2 MUST NOT resurface as phantom Ready
+                h_old_p2 = {"kind": "claude", "status": "done", "ts": t_cur[0] - 600, "message": "", "cwd": "/home/u/p2", "agent_pid": 4202, "ancestors": [4202, 4200]}
+                h_wait_p1 = {"kind": "claude", "status": "waiting", "ts": t_cur[0] - 2, "message": "Approve", "cwd": "/home/u/p1", "agent_pid": 4201, "ancestors": [4201, 4200]}
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(mk_wins("✳ Task A", "✳ Task B", "⠐ Task C"), "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=[h_wait_p1, h_old_p2]),
+                ):
+                    r1 = ar.build_snapshot(emit_nudges=True)
+                self.assertNotIn("hook:claude:4202", {a["id"] for a in r1["agents"]})
+                self.assertEqual(r1["counts"]["done"], 0)
+
+                # Now P2 runs and finishes WHILE P1 is blocked -> hook:claude:4202 surfaces as done
+                t_cur[0] += 5
+                h_new_p2 = {"kind": "claude", "status": "done", "ts": t_cur[0] - 1, "message": "", "cwd": "/home/u/p2", "agent_pid": 4202, "ancestors": [4202, 4200]}
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(mk_wins("✳ Task A", "✳ Task B", "⠐ Task C"), "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=[h_new_p2, h_wait_p1]),
+                ):
+                    r2 = ar.build_snapshot(emit_nudges=True)
+                self.assertIn("hook:claude:4202", {a["id"] for a in r2["agents"]})
+
+                # P1 is approved (no longer waiting), then P3 finishes -> win:0xw2 MUST become done & nudge!
+                t_cur[0] += 5
+                h_work_p1 = {"kind": "claude", "status": "working", "ts": t_cur[0] - 2, "message": "Run", "cwd": "/home/u/p1", "agent_pid": 4201, "ancestors": [4201, 4200]}
+                h_done_p3 = {"kind": "claude", "status": "done", "ts": t_cur[0] - 1, "message": "", "cwd": "/home/u/p3", "agent_pid": 4203, "ancestors": [4203, 4200]}
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(mk_wins("⠐ Task A", "✳ Task B", "✳ Task C"), "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=[h_done_p3, h_work_p1, h_new_p2]),
+                ):
+                    r3 = ar.build_snapshot(emit_nudges=True)
+                by_r3 = {a["id"]: a for a in r3["agents"]}
+                self.assertEqual(by_r3["win:0xw2"]["status"], "done")
+                self.assertIn("win:0xw2", {n["agentId"] for n in r3["nudges"]})
+
 
 if __name__ == "__main__":
     unittest.main()

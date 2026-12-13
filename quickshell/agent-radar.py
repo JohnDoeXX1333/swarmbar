@@ -783,15 +783,15 @@ def collect_terminal_agents(
         prev_win_pid = int(prev_lookup.get(f"win:{addr}", {}).get("agentPid") or 0)
         if len(outer_agents) > 1:
             claimed_addrs.add(addr)
-            # Only bind the window title to a pane when cwd basename unambiguously matches it;
+            # Only bind the window title to a pane when EXACTLY ONE pane's cwd basename matches it;
             # keep row_id strictly bound to agent_pid (never swapped by tab title) so state,
             # acks, and sticky toasts stay attached to the same agent across tab switches.
-            primary_idx = -1
-            for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents):
-                base = Path(acwd).name if acwd and acwd != home else ""
-                if base and _title_matches_cwd_base(title, base):
-                    primary_idx = idx_a
-                    break
+            matching_idxs = [
+                idx_a
+                for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents)
+                if acwd and acwd != home and _title_matches_cwd_base(title, Path(acwd).name)
+            ]
+            primary_idx = matching_idxs[0] if len(matching_idxs) == 1 else -1
             for idx_a, (apid, akind, acwd) in enumerate(outer_agents):
                 sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
                 base = Path(acwd).name if acwd and acwd != home else ""
@@ -1103,6 +1103,7 @@ def collect_terminal_agents(
                 and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
             ]
         )
+        min_wait_ts = min((float(h.get("ts", 0)) for _idx, h in unbound_wait), default=0.0)
         unbound_done = (
             []
             if all_spinning
@@ -1113,15 +1114,22 @@ def collect_terminal_agents(
                 and h.get("status") == "done"
                 and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
                 and (
-                    bool(unbound_wait)
+                    (
+                        bool(unbound_wait)
+                        and float(h.get("ts", 0)) >= min_wait_ts - 2.0
+                        and (now - float(h.get("ts", 0))) <= 30.0
+                    )
                     or not unambiguous_count
                     or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
                 )
             ]
         )
         if unbound_wait or unbound_done:
-            for urow in unmatched_rows:
-                urow["suppress_idle_done"] = True
+            # Only suppress working->idle promotion on sibling windows while an unbound waiting hook
+            # is actually present (never let a lingering done hook silence future sibling completions).
+            if unbound_wait:
+                for urow in unmatched_rows:
+                    urow["suppress_idle_done"] = True
             unclaimed_wins = [w for w in shared_windows_by_pid.get(win_pid, []) if w["addr"] not in claimed_addrs]
             anchor = unmatched_rows[0] if unmatched_rows else (unclaimed_wins[0] if unclaimed_wins else group_rows[0])
             for idx, h in unbound_wait:
@@ -1246,7 +1254,7 @@ def collect_terminal_agents(
                 "threadId": "",
                 "updatedAt": updated_at,
                 "eventTs": event_ts,
-                "suppressIdleDone": bool(row.get("suppress_idle_done")),
+                "suppressIdleDone": bool(row.get("suppress_idle_done") or is_ambig),
             }
         )
 
@@ -2002,7 +2010,7 @@ def _collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> tuple[list[d
                 "workspace": herdr_win.get("workspace", 0),
                 "address": herdr_win.get("address", ""),
                 "threadId": "",
-                "updatedAt": now,
+                "updatedAt": 0.0,
                 "eventTs": 0.0,
             }
         )
@@ -2143,12 +2151,12 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             acked_at = max(float(prev.get("acked_at", 0) or 0), float(acked_map.get(aid, 0) or 0))
             live_alert = bool(prev.get("live_alert", False))
 
-            if a["source"] in ("terminal", "herdr") and prev_st == "working" and st == "idle" and not a.get("suppressIdleDone"):
+            if a["source"] == "terminal" and prev_st == "working" and st == "idle" and not a.get("suppressIdleDone"):
                 st = "done"
                 a["status"] = "done"
 
             if (
-                a["source"] in ("terminal", "herdr")
+                a["source"] == "terminal"
                 and prev_st == "done"
                 and st == "idle"
                 and acked_status != "done"
@@ -2194,11 +2202,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             )
 
             prev_status_since = status_since
+            updated_at_val = float(a.get("updatedAt", 0) or 0)
             stale_repromote = (
                 prev_st == "idle"
                 and st == "done"
                 and not same_status_new_episode
-                and float(a.get("updatedAt", 0) or 0) <= prev_status_since + 1.0
+                and updated_at_val > 0
+                and updated_at_val <= prev_status_since + 1.0
             )
             resurfaced_acked = (
                 bool(prev_st)
@@ -2206,6 +2216,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 and st in ("done", "error")
                 and event_ts > 0
                 and acked_at >= event_ts
+            )
+            untimed_acked_return = (
+                (not prev_st)
+                and event_ts == 0
+                and updated_at_val == 0
+                and acked_at > 0
+                and st in ("done", "waiting", "error")
             )
             if st != prev_st or not status_since or same_status_new_episode:
                 if same_status_new_episode:
@@ -2215,21 +2232,27 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     if acked_map.get(aid, 0.0) < status_since and aid in acked_map:
                         del acked_map[aid]
                         acked_dirty = True
+                elif untimed_acked_return:
+                    status_since = acked_at
+                    acked_status = st
                 elif stale_repromote or resurfaced_acked:
                     status_since = event_ts if event_ts > 0 else (prev_status_since or now)
-                elif not prev_st and a.get("updatedAt"):
-                    status_since = float(a["updatedAt"])
+                elif not prev_st and updated_at_val:
+                    status_since = updated_at_val
                 else:
                     status_since = now
                 last_nudged = 0.0
                 renudge_count = 0
-                if stale_repromote or resurfaced_acked:
+                if stale_repromote or resurfaced_acked or untimed_acked_return:
                     live_alert = False
                 else:
                     live_alert = bool(prev_st and st in ("waiting", "done", "error")) or (st == "waiting")
                 if st != acked_status and acked_at < status_since:
                     acked_status = ""
                     acked_at = 0.0
+                    if aid in acked_map and acked_map[aid] < status_since:
+                        del acked_map[aid]
+                        acked_dirty = True
 
             # Auto-acknowledge when user is actively viewing that terminal or T3 thread
             t3_viewing = a["source"] == "t3" and aid == unique_t3_viewing_id
@@ -2278,7 +2301,10 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 fresh_idle_done = (
                     st == "done"
                     and prev_st == "idle"
-                    and float(a.get("updatedAt", 0) or 0) > prev_status_since + 1.0
+                    and (
+                        updated_at_val > prev_status_since + 1.0
+                        or (a["source"] == "herdr" and updated_at_val == 0)
+                    )
                 )
                 if st == "waiting" and (prev_st != "waiting" or same_status_new_episode or fresh_unseen) and not viewing:
                     nudges.append(
