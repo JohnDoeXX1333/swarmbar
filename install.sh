@@ -12,6 +12,10 @@ install -m 644 "$SCRIPT_DIR/quickshell/Swarm.qml" "$QS_DIR/Swarm.qml"
 install -m 644 "$SCRIPT_DIR/quickshell/SwarmGlyph.qml" "$QS_DIR/SwarmGlyph.qml"
 install -m 644 "$SCRIPT_DIR/quickshell/SpawnComposer.qml" "$QS_DIR/SpawnComposer.qml"
 install -m 644 "$SCRIPT_DIR/quickshell/AgentsOverlay.qml" "$QS_DIR/AgentsOverlay.qml"
+if [[ -f "$QS_DIR/NotificationsOverlay.qml" ]] && ! grep -q "Swarm\." "$QS_DIR/NotificationsOverlay.qml"; then
+  cp "$QS_DIR/NotificationsOverlay.qml" "$QS_DIR/NotificationsOverlay.qml.bak-swarmbar"
+  echo "Backed up existing NotificationsOverlay.qml to $QS_DIR/NotificationsOverlay.qml.bak-swarmbar"
+fi
 install -m 644 "$SCRIPT_DIR/quickshell/NotificationsOverlay.qml" "$QS_DIR/NotificationsOverlay.qml"
 
 if [[ ! -f "$QS_DIR/Theme.qml" ]]; then
@@ -26,6 +30,7 @@ fi
 if [[ ! -f "$QS_DIR/qmldir" ]]; then
   install -m 644 "$SCRIPT_DIR/quickshell/qmldir.example" "$QS_DIR/qmldir"
 else
+  grep -q "singleton Theme " "$QS_DIR/qmldir" || echo "singleton Theme 1.0 Theme.qml" >> "$QS_DIR/qmldir"
   grep -q "singleton Swarm " "$QS_DIR/qmldir" || echo "singleton Swarm 1.0 Swarm.qml" >> "$QS_DIR/qmldir"
   grep -q "SwarmGlyph " "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"
   grep -q "SpawnComposer " "$QS_DIR/qmldir" || echo "SpawnComposer 1.0 SpawnComposer.qml" >> "$QS_DIR/qmldir"

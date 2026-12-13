@@ -282,41 +282,37 @@ Scope {
 
     // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
     // Rules:
-    // - Non-agent apps (Firefox, pacman, Slack, Thunderbird, Spotify) always pass through.
+    // - Non-agent, non-terminal apps (Firefox, Slack, pacman, Thunderbird, Spotify) ALWAYS pass through.
     // - Direct agent apps only suppress status/lifecycle alerts (not "Update available" / "Login expired").
-    // - Terminal OSC notifications suppress completions (Swarmbar detects spinner stop) and hooked
-    //   Claude prompts, but preserve unhooked OMP/Pi/Codex "Waiting for input" / approval alerts
-    //   unless Swarmbar already has a card for that exact agent.
+    // - Terminal OSC notifications suppress completion duplicates (Swarmbar tracks spinner stop) and
+    //   any alert that already matches an active/recent Swarmbar card, while preserving unhooked
+    //   waiting/approval alerts so no permission prompt is ever lost.
     function isSwarmbarOwnedOsNotif(appName, summary, body) {
-        if (matchesActiveOrRecentAgentToast(summary, body)) return true
+        const directAgent = isDirectAgentOsApp(appName)
+        const termApp = isTerminalOsApp(appName, summary)
+        if (!directAgent && !termApp) return false
+
         const rawBody = (body || "").trim()
         const b = normalizeMatchText(rawBody)
         const s = normalizeMatchText(summary)
         const combined = (s + " " + b).trim()
         const isSysNotice = /\b(update available|new version|login|sign in|signed out|session expired|auth|quota|billing|subscription)\b/.test(combined)
+        if (isSysNotice) return false
 
-        if (isDirectAgentOsApp(appName)) {
-            if (isSysNotice) return false
+        if (matchesActiveOrRecentAgentToast(summary, body)) return true
+
+        if (directAgent) {
             return /\b(complete|completed|done|finished|ready|waiting|input|approval|permission|turn|failed|error|thread)\b/.test(combined)
         }
-        if (!isTerminalOsApp(appName, summary)) return false
-        if (isSysNotice) return false
 
         const isNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
         const isCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
-
-        // Claude Code has native Swarmbar hooks for both completion and waiting
-        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*claude(?:\s+code)?\s*[:·-]/.test(b)
-            || (/\bclaude\s+code\b/.test(b) && (isCompletion || isNeedsInput))) {
-            return true
-        }
-        // Unhooked CLI agents (OMP, Pi, Codex, OpenCode, Agy, Herdr): suppress completion duplicates
-        // (Swarmbar tracks spinner stop) but keep waiting/approval alerts so none are lost.
         if (isNeedsInput) return false
-        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b) && isCompletion) {
+
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|claude(?:\s+code)?|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b) && isCompletion) {
             return true
         }
-        if (/\b(?:omp|codex|opencode|herdr)\b/.test(b) && isCompletion) {
+        if (/\b(?:omp|claude\s+code|codex|opencode|herdr)\b/.test(b) && isCompletion) {
             return true
         }
         if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)/.test(rawBody) && isCompletion) {
@@ -477,6 +473,16 @@ Scope {
     }
 
     function requestDismiss(nid) {
+        if (queuedEntries.length > 0) {
+            const kept = []
+            for (let q = 0; q < queuedEntries.length; q++) {
+                if (queuedEntries[q].nid !== nid) kept.push(queuedEntries[q])
+            }
+            if (kept.length !== queuedEntries.length) {
+                queuedEntries = kept
+                if (liveObjects[nid]) delete liveObjects[nid]
+            }
+        }
         for (let i = 0; i < activeModel.count; i++) {
             if (activeModel.get(i).nid === nid) {
                 activeModel.setProperty(i, "dismissing", true)

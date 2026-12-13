@@ -420,6 +420,14 @@ def collect_terminal_agents(
     herdr_window: dict[str, Any] = {}
     home = str(Path.home())
 
+    # Count Hyprland terminal windows per PID to detect single-instance terminals (e.g. Ghostty/Kitty)
+    pid_window_counts: dict[int, int] = {}
+    for c in clients:
+        cls = (c.get("class") or "").lower()
+        wpid = int(c.get("pid") or 0)
+        if wpid > 0 and any(tc in cls for tc in TERMINAL_CLASSES):
+            pid_window_counts[wpid] = pid_window_counts.get(wpid, 0) + 1
+
     for c in clients:
         cls = (c.get("class") or "").lower()
         addr = c.get("address") or ""
@@ -430,23 +438,45 @@ def collect_terminal_agents(
         if "t3code" in cls or "t3-code" in cls:
             t3_window = {"address": addr, "workspace": ws, "title": title}
             continue
-        if "herdr" in cls:
+        if "herdr" in cls or "herdr" in title.lower():
             herdr_window = {"address": addr, "workspace": ws, "title": title}
 
         if not any(tc in cls for tc in TERMINAL_CLASSES):
             continue
 
         desc = get_descendants(win_pid, children, info)
-        det = detect_agent_in_window(title, desc)
+        if not herdr_window and any(
+            d[1].lower() == "herdr" or "/herdr" in d[2].lower() or d[2].lower().startswith("herdr ")
+            for d in desc
+        ):
+            herdr_window = {"address": addr, "workspace": ws, "title": title}
+
+        shared_pid = pid_window_counts.get(win_pid, 0) > 1
+        # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
+        # to plain shell windows; rely on window title detection instead.
+        det = detect_agent_in_window(title, [] if shared_pid else desc)
         if not det:
             continue
 
         kind, agent_pid, cwd = det
-        pid_set = {win_pid} | {d[0] for d in desc}
-        if agent_pid:
-            pid_set.add(agent_pid)
-
-        hook = match_hook(hooks, kind, pid_set, cwd)
+        if shared_pid:
+            # Narrow hook matching to hooks whose cwd basename appears in this window title
+            norm_t = title.lower()
+            hook = None
+            for h in hooks:
+                if h.get("kind") != kind:
+                    continue
+                h_cwd = h.get("cwd") or ""
+                base = Path(h_cwd).name.lower() if h_cwd and h_cwd != home else ""
+                if base and base in norm_t:
+                    hook = h
+                    cwd = h_cwd
+                    break
+        else:
+            pid_set = {win_pid} | {d[0] for d in desc}
+            if agent_pid:
+                pid_set.add(agent_pid)
+            hook = match_hook(hooks, kind, pid_set, cwd)
         spinning = has_spinner(title)
 
         status = "idle"
@@ -458,7 +488,8 @@ def collect_terminal_agents(
             h_ts = float(hook.get("ts", 0))
             h_msg = hook.get("message", "")
             age = now - h_ts
-            if h_status == "waiting" and age < 1800:
+            # Live waiting hooks are already PID-validated by load_hooks; do not expire them at 30m
+            if h_status == "waiting" and age < HOOK_STALE_SEC:
                 if spinning:
                     status = "working"
                     updated_at = now
@@ -873,19 +904,28 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
         acked_dirty = False
         prev_map: dict[str, Any] = state.get("agents", {})
         cached_by_source: dict[str, list[dict[str, Any]]] = state.get("last_source_agents", {})
+        cached_source_ts: dict[str, float] = state.get("last_source_ts", {})
 
-        # Retain last healthy collection for any source that hit a transient failure
+        # Retain last healthy collection briefly (up to 30s) on a transient failure; expire after 30s
         raw_agents: list[dict[str, Any]] = []
         next_source_cache: dict[str, list[dict[str, Any]]] = {}
+        next_source_ts: dict[str, float] = {}
         for src in ("terminal", "t3", "herdr"):
             if source_ok.get(src, True):
                 src_rows = [dict(a) for a in by_source.get(src, [])]
                 next_source_cache[src] = [dict(a) for a in src_rows]
+                next_source_ts[src] = now
                 raw_agents.extend(src_rows)
             else:
-                preserved = [dict(a) for a in cached_by_source.get(src, [])]
-                next_source_cache[src] = [dict(a) for a in preserved]
-                raw_agents.extend(preserved)
+                last_ok_ts = float(cached_source_ts.get(src, 0) or 0)
+                if last_ok_ts > 0 and (now - last_ok_ts) < 30.0:
+                    preserved = [dict(a) for a in cached_by_source.get(src, [])]
+                    next_source_cache[src] = [dict(a) for a in preserved]
+                    next_source_ts[src] = last_ok_ts
+                    raw_agents.extend(preserved)
+                else:
+                    next_source_cache[src] = []
+                    next_source_ts[src] = 0.0
 
         # Precompute unique T3 title matches so ambiguous titles never auto-ack the wrong thread
         t3_match_ids: list[str] = []
@@ -1069,6 +1109,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             state["agents"] = new_map
             state["last_counts"] = counts
             state["last_source_agents"] = next_source_cache
+            state["last_source_ts"] = next_source_ts
             state["last_commit_at"] = collected_at
             save_state(state)
             if acked_dirty:
@@ -1175,8 +1216,9 @@ def cmd_focus(agent_id: str) -> None:
             ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {ws} }})"]
         ) or _dispatch_hypr_ok(["hyprctl", "dispatch", "workspace", str(ws)])
 
-    # 2. For T3 Code threads, deep-link directly into that exact thread
+    # 2. For T3 Code threads, deep-link directly into that exact thread (required to consider jump successful)
     if target.get("source") == "t3" and target.get("threadId"):
+        t3_dispatched = False
         env_id = get_t3_env_id()
         t3_bin = _find_t3_bin()
         if env_id and t3_bin:
@@ -1190,9 +1232,10 @@ def cmd_focus(agent_id: str) -> None:
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                dispatched = True
+                t3_dispatched = True
             except Exception:
                 pass
+        dispatched = t3_dispatched
 
     if not dispatched:
         sys.exit(1)

@@ -308,6 +308,37 @@ class SwarmbarRegressionTests(unittest.TestCase):
                     ar.cmd_ack_all()
                 self.assertFalse((ps / "acked.json").exists())
 
+                # T3 focus with working Hyprland focus but missing T3 binary -> must fail and NOT ack
+                t3_row = {
+                    "id": "t3:th1", "source": "t3", "kind": "t3", "title": "My Thread",
+                    "project": "demo", "status": "done", "detail": "demo",
+                    "workspace": 2, "address": "0x1", "threadId": "th1", "updatedAt": time.time(),
+                }
+                with (
+                    mock.patch.object(ar, "_collect_all_raw", return_value=({"terminal": [], "t3": [t3_row], "herdr": []}, {"terminal": True, "t3": True, "herdr": True}, "", "")),
+                    mock.patch.object(ar, "_dispatch_hypr_ok", return_value=True),
+                    mock.patch.object(ar, "_find_t3_bin", return_value=""),
+                    self.assertRaises(SystemExit) as cm_t3,
+                ):
+                    ar.cmd_focus("t3:th1")
+                self.assertEqual(cm_t3.exception.code, 1)
+                self.assertFalse((ps / "acked.json").exists())
+
+    def test_single_instance_terminal_does_not_create_phantom_agent_on_shell_window(self) -> None:
+        now = time.time()
+        clients = [
+            {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "✳ Fix tests", "pid": 5000},
+            {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "dev@box:~/notes", "pid": 5000},
+        ]
+        children = {5000: [5001, 5002]}
+        info = {
+            5000: ("ghostty", "ghostty", "/home/dev"),
+            5001: ("claude", "/usr/bin/claude", "/home/dev/repo-a"),
+            5002: ("zsh", "zsh", "/home/dev/notes"),
+        }
+        agents, _ = ar.collect_terminal_agents(clients, children, info, [], now)
+        self.assertEqual([a["address"] for a in agents], ["0x1"])
+
     def test_spawn_meta_ranking_filtering_and_spawn_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

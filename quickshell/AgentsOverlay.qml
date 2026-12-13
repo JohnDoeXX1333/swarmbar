@@ -550,7 +550,12 @@ Scope {
         repeat: true
         running: true
         triggeredOnStart: true
-        onTriggered: agentsScope.refreshNow()
+        onTriggered: {
+            agentsScope.refreshNow()
+            if (agentsScope.open && agentsScope.composeOpen && agentsScope.spawnMeta && !agentsScope.spawnMeta.serverUp) {
+                agentsScope.refreshSpawnMeta()
+            }
+        }
     }
 
     Timer {
