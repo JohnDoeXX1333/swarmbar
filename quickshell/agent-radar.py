@@ -276,10 +276,12 @@ def get_descendants(
     children: dict[int, list[int]],
     info: dict[int, tuple[str, str, str]],
     max_depth: int = 5,
+    stop_pids: set[int] | None = None,
 ) -> list[tuple[int, str, str, str]]:
     out: list[tuple[int, str, str, str]] = []
     stack = [(root_pid, 0)]
     seen = {root_pid}
+    barriers = stop_pids or set()
     while stack:
         p, d = stack.pop()
         if d >= max_depth:
@@ -288,6 +290,9 @@ def get_descendants(
             if c in seen:
                 continue
             seen.add(c)
+            # Do not descend into child processes that own their own terminal window
+            if c != root_pid and c in barriers:
+                continue
             if c in info:
                 comm, cmd, cwd = info[c]
                 out.append((c, comm, cmd, cwd))
@@ -465,6 +470,7 @@ def collect_terminal_agents(
         wpid = int(c.get("pid") or 0)
         if wpid > 0 and any(tc in cls for tc in TERMINAL_CLASSES):
             pid_window_counts[wpid] = pid_window_counts.get(wpid, 0) + 1
+    terminal_pids = set(pid_window_counts.keys())
 
     # Pass 1: discover windows, detect agents, and defer shared-PID hook assignment until all siblings are known
     pending_rows: list[dict[str, Any]] = []
@@ -485,7 +491,7 @@ def collect_terminal_agents(
         if not any(tc in cls for tc in TERMINAL_CLASSES):
             continue
 
-        desc = get_descendants(win_pid, children, info)
+        desc = get_descendants(win_pid, children, info, stop_pids=terminal_pids)
         if herdr_prio < 2 and any(
             d[1].lower() == "herdr" or "/herdr" in d[2].lower() or d[2].lower().startswith("herdr ")
             for d in desc
@@ -498,13 +504,14 @@ def collect_terminal_agents(
 
         shared_pid = pid_window_counts.get(win_pid, 0) > 1
         # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
-        # to plain shell windows; rely on window title, prior known kind, or braille spinner + live descendant.
+        # to plain shell windows; rely on window title, prior known kind (while matching CLI is alive),
+        # or braille spinner + live Claude descendant.
         det = detect_agent_in_window(title, [] if shared_pid else desc)
-        if not det and shared_pid and has_spinner(title):
+        if not det and shared_pid:
             prev_kind = str(prev_lookup.get(f"win:{addr}", {}).get("kind") or "")
             if prev_kind and _desc_has_kind(desc, prev_kind):
                 det = (prev_kind, 0, "")
-            elif BRAILLE_SPINNER_START_RE.match((title or "").lstrip()) and _desc_has_kind(desc, "claude"):
+            elif has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()) and _desc_has_kind(desc, "claude"):
                 det = ("claude", 0, "")
         if not det:
             continue
@@ -524,11 +531,13 @@ def collect_terminal_agents(
                 "cwd": cwd,
                 "pid_set": pid_set,
                 "hook": None,
+                "suppress_idle_done": False,
             }
         )
 
     # Pass 2: assign hooks cleanly (shared-PID windows require same-terminal PID ancestry)
     used_hooks: set[int] = set()
+    unbound_waiting_agents: list[dict[str, Any]] = []
     shared_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for row in pending_rows:
         if not row["shared_pid"]:
@@ -579,6 +588,43 @@ def collect_terminal_agents(
                 if h.get("cwd"):
                     unmatched_rows[0]["cwd"] = h["cwd"]
                 break
+        elif len(unmatched_rows) > 1:
+            # Multiple ambiguous sibling windows on the same PID: if an eligible waiting hook remains unbound,
+            # do not infer 'done' on idle siblings and surface the waiting hook as its own Needs-input row.
+            unbound_wait = [
+                (idx, h)
+                for idx, h in eligible
+                if idx not in used_hooks
+                and h.get("status") == "waiting"
+                and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
+            ]
+            if unbound_wait:
+                for urow in unmatched_rows:
+                    urow["suppress_idle_done"] = True
+                anchor = unmatched_rows[0]
+                for idx, h in unbound_wait:
+                    used_hooks.add(idx)
+                    h_ts = float(h.get("ts", 0))
+                    h_cwd = h.get("cwd") or ""
+                    h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
+                    h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
+                    h_msg = h.get("message") or "Needs approval"
+                    unbound_waiting_agents.append(
+                        {
+                            "id": f"hook:{kind}:{h_pid}",
+                            "source": "terminal",
+                            "kind": kind,
+                            "title": h_proj or f"{kind.capitalize()} session",
+                            "project": h_proj,
+                            "status": "waiting",
+                            "detail": h_msg,
+                            "workspace": anchor["ws"],
+                            "address": anchor["addr"],
+                            "threadId": "",
+                            "updatedAt": h_ts,
+                            "eventTs": h_ts,
+                        }
+                    )
 
     for row in pending_rows:
         addr = row["addr"]
@@ -646,9 +692,11 @@ def collect_terminal_agents(
                 "threadId": "",
                 "updatedAt": updated_at,
                 "eventTs": event_ts,
+                "suppressIdleDone": bool(row.get("suppress_idle_done")),
             }
         )
 
+    agents.extend(unbound_waiting_agents)
     return agents, {"t3": t3_window, "herdr": herdr_window}
 
 
@@ -681,6 +729,21 @@ def _collect_t3_agents(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_provider_threads'"
             ).fetchone()
         )
+        has_turn_items_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_turn_items'"
+            ).fetchone()
+        )
+        has_messages_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_messages'"
+            ).fetchone()
+        )
+        run_cols = {
+            r[1]
+            for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_runs)").fetchall()
+        }
+        has_run_payload = "payload_json" in run_cols
         thread_cols = {
             r[1]
             for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_threads)").fetchall()
@@ -773,11 +836,22 @@ def _collect_t3_agents(
                      SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.awaited'), 0) = 1
                                 OR COALESCE(json_extract(bt.value, '$.kind'), '') IN ('subagent', 'background_task')
                               THEN 1 ELSE 0 END) AS holding_bg_cnt,
+                     SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.kind'), '') = 'monitor'
+                               AND COALESCE(json_extract(bt.value, '$.taskId'), '') NOT LIKE 'pull-request-watch:%'
+                              THEN 1 ELSE 0 END) AS monitor_bg_cnt,
                      SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
                               THEN 1 ELSE 0 END) AS user_action_bg_cnt,
                      SUM(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
                                AND json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                              THEN 1 ELSE 0 END) AS child_user_action_cnt
+                              THEN 1 ELSE 0 END) AS child_user_action_cnt,
+                     MIN(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
+                              THEN COALESCE(json_extract(bt.value, '$.needsUserActionAt'),
+                                            json_extract(bt.value, '$.startedAt'),
+                                            json_extract(bt.value, '$.createdAt'))
+                              ELSE NULL END) AS user_action_since,
+                     GROUP_CONCAT(CASE WHEN COALESCE(json_extract(bt.value, '$.needsUserAction'), 0) = 1
+                                       THEN COALESCE(json_extract(bt.value, '$.taskId'), '')
+                                       ELSE NULL END) AS user_action_ids
               FROM orchestration_v2_projection_threads t2
               JOIN orchestration_v2_projection_provider_threads pt
                 ON pt.provider_thread_id = t2.active_provider_thread_id
@@ -788,15 +862,73 @@ def _collect_t3_agents(
               GROUP BY CASE WHEN json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                             THEN COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'), t2.thread_id)
                             ELSE t2.thread_id END
-              HAVING holding_bg_cnt > 0 OR user_action_bg_cnt > 0
+              HAVING holding_bg_cnt > 0 OR monitor_bg_cnt > 0 OR user_action_bg_cnt > 0
             ),
             """
             if has_active_pt_col
             else """
             pending_bg_tasks AS (
-              SELECT NULL AS thread_id, 0 AS holding_bg_cnt, 0 AS user_action_bg_cnt, 0 AS child_user_action_cnt WHERE 0
+              SELECT NULL AS thread_id, 0 AS holding_bg_cnt, 0 AS monitor_bg_cnt, 0 AS user_action_bg_cnt, 0 AS child_user_action_cnt, NULL AS user_action_since, NULL AS user_action_ids WHERE 0
             ),
             """
+        )
+
+        pending_turn_items_cte = (
+            """
+            pending_turn_items AS (
+              SELECT CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                          THEN COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id)
+                          ELSE ti.thread_id END AS thread_id,
+                     SUM(CASE WHEN ti.type = 'secret_request' THEN 1 ELSE 0 END) AS secret_cnt,
+                     SUM(CASE WHEN ti.type = 'link_request' THEN 1 ELSE 0 END) AS link_cnt,
+                     SUM(CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                               AND COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id) != ti.thread_id
+                              THEN 1 ELSE 0 END) AS child_item_cnt,
+                     MIN(ti.updated_at) AS item_since
+              FROM orchestration_v2_projection_turn_items ti
+              LEFT JOIN orchestration_v2_projection_threads tt ON tt.thread_id = ti.thread_id
+              WHERE ti.status = 'waiting'
+                AND (
+                  ti.type = 'link_request'
+                  OR (ti.type = 'secret_request' AND ti.thread_id IN (SELECT thread_id FROM active_run_threads))
+                )
+                AND (tt.thread_id IS NULL OR (tt.deleted_at IS NULL AND tt.archived_at IS NULL))
+              GROUP BY CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                            THEN COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id)
+                            ELSE ti.thread_id END
+            ),
+            """
+            if has_turn_items_tbl
+            else """
+            pending_turn_items AS (
+              SELECT NULL AS thread_id, 0 AS secret_cnt, 0 AS link_cnt, 0 AS child_item_cnt, NULL AS item_since WHERE 0
+            ),
+            """
+        )
+
+        run_bg_wake_sql = (
+            """
+              (SELECT CASE
+                 WHEN r.payload_json IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_messages m
+                    WHERE m.message_id = json_extract(r.payload_json, '$.userMessageId')
+                      AND json_extract(m.payload_json, '$.delegatedCompletion') IS NULL
+                      AND json_extract(m.payload_json, '$.notification.outcome') = 'updated'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_messages m2
+                    WHERE m2.thread_id = t.thread_id
+                      AND json_extract(m2.payload_json, '$.runId') = r.run_id
+                      AND json_extract(m2.payload_json, '$.createdBy') = 'user'
+                  )
+                 THEN 1 ELSE 0 END
+               FROM orchestration_v2_projection_runs r
+               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS latest_run_bg_wake,
+            """
+            if (has_messages_tbl and has_run_payload)
+            else "0 AS latest_run_bg_wake,"
         )
 
         rows = conn.execute(
@@ -830,6 +962,7 @@ def _collect_t3_agents(
             {waking_sub_cte}
             {pending_outbox_cte}
             {pending_bg_cte}
+            {pending_turn_items_cte}
             pending_req_counts AS (
               SELECT CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                           THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
@@ -855,6 +988,8 @@ def _collect_t3_agents(
               UNION
               SELECT thread_id FROM pending_req_counts
               UNION
+              SELECT thread_id FROM pending_turn_items
+              UNION
               SELECT parent_id AS thread_id FROM active_child_counts
               UNION
               SELECT parent_id AS thread_id FROM waking_subagents WHERE waking_cnt > 0
@@ -862,6 +997,16 @@ def _collect_t3_agents(
               SELECT thread_id FROM pending_outbox_turns
               UNION
               SELECT thread_id FROM pending_bg_tasks
+              UNION
+              SELECT t.thread_id
+              FROM orchestration_v2_projection_threads t
+              WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+                AND json_type(t.payload_json, '$.pullRequests') = 'array'
+                AND EXISTS (
+                  SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') pr
+                  WHERE json_extract(pr.value, '$.watch') IS NOT NULL
+                    AND COALESCE(json_extract(pr.value, '$.source'), '') != 'stack-dismissed'
+                )
               UNION
               -- Plus the 40 most recently updated top-level threads (for recent done + idle search)
               SELECT thread_id FROM (
@@ -889,23 +1034,33 @@ def _collect_t3_agents(
               (SELECT r.completed_at FROM orchestration_v2_projection_runs r
                WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
+              {run_bg_wake_sql}
               COALESCE(prc.cnt, 0) AS pending_reqs,
               COALESCE(prc.child_cnt, 0) AS pending_child_reqs,
               COALESCE(prc.cmd_cnt, 0) AS pending_cmd_reqs,
               COALESCE(prc.input_cnt, 0) AS pending_input_reqs,
               prc.pending_since AS pending_since,
+              COALESCE(pti.secret_cnt, 0) AS pending_secret_items,
+              COALESCE(pti.link_cnt, 0) AS pending_link_items,
+              COALESCE(pti.child_item_cnt, 0) AS pending_child_items,
+              pti.item_since AS pending_item_since,
               COALESCE(acc.cnt, 0) AS active_children,
               COALESCE(ws.waking_cnt, 0) AS waking_children,
               ws.latest_sub_completed AS latest_sub_completed,
               COALESCE(pot.cnt, 0) AS pending_outbox,
               COALESCE(pbg.holding_bg_cnt, 0) AS pending_bg,
+              COALESCE(pbg.monitor_bg_cnt, 0) AS monitor_bg,
               COALESCE(pbg.user_action_bg_cnt, 0) AS user_action_bg,
               COALESCE(pbg.child_user_action_cnt, 0) AS child_user_action_bg,
+              pbg.user_action_since AS user_action_since,
+              pbg.user_action_ids AS user_action_ids,
+              json_extract(t.payload_json, '$.pullRequests') AS pull_requests_json,
               json_extract(t.payload_json, '$.settledAt') AS settled_at
             FROM candidate_ids cid
             JOIN orchestration_v2_projection_threads t ON t.thread_id = cid.thread_id
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
             LEFT JOIN pending_req_counts prc ON prc.thread_id = t.thread_id
+            LEFT JOIN pending_turn_items pti ON pti.thread_id = t.thread_id
             LEFT JOIN active_child_counts acc ON acc.parent_id = t.thread_id
             LEFT JOIN waking_subagents ws ON ws.parent_id = t.thread_id
             LEFT JOIN pending_outbox_turns pot ON pot.thread_id = t.thread_id
@@ -934,12 +1089,41 @@ def _collect_t3_agents(
         pending_child_reqs = int(r["pending_child_reqs"] or 0)
         pending_cmd_reqs = int(r["pending_cmd_reqs"] or 0)
         pending_input_reqs = int(r["pending_input_reqs"] or 0)
+        pending_secret_items = int(r["pending_secret_items"] or 0)
+        pending_link_items = int(r["pending_link_items"] or 0)
+        pending_child_items = int(r["pending_child_items"] or 0)
+        pending_item_since_ts = parse_iso(r["pending_item_since"])
         active_children = int(r["active_children"] or 0)
         waking_children = int(r["waking_children"] or 0)
         pending_outbox = int(r["pending_outbox"] or 0)
         pending_bg = int(r["pending_bg"] or 0)
+        monitor_bg = int(r["monitor_bg"] or 0)
+        latest_run_bg_wake = bool(r["latest_run_bg_wake"])
+        if latest_run_bg_wake and monitor_bg > 0:
+            pending_bg += monitor_bg
+        # Count pull request watches holding completion (mirrors T3's pullRequestWatchTasks)
+        pr_watch_cnt = 0
+        if r["pull_requests_json"]:
+            try:
+                prs = json.loads(r["pull_requests_json"])
+                if isinstance(prs, list):
+                    for pr in prs:
+                        if not isinstance(pr, dict) or pr.get("watch") is None:
+                            continue
+                        if pr.get("source") == "stack-dismissed":
+                            continue
+                        w = pr.get("watch") if isinstance(pr.get("watch"), dict) else {}
+                        snap_state = (pr.get("snapshot") or {}).get("state") if isinstance(pr.get("snapshot"), dict) else None
+                        if not (w.get("checksPending") is False and w.get("until") != "merged" and snap_state != "merged"):
+                            pr_watch_cnt += 1
+            except Exception:
+                pass
+        pending_bg += pr_watch_cnt
+
         user_action_bg = int(r["user_action_bg"] or 0)
         child_user_action_bg = int(r["child_user_action_bg"] or 0)
+        user_action_since_ts = parse_iso(r["user_action_since"])
+        user_action_ids = str(r["user_action_ids"] or "")
         latest_sub_completed_ts = parse_iso(r["latest_sub_completed"])
         updated_ts = parse_iso(r["updated_at"])
         run_completed_ts = parse_iso(r["run_completed"])
@@ -953,6 +1137,7 @@ def _collect_t3_agents(
         detail = proj
         ref_ts = updated_ts
         event_ts = 0.0
+        episode_key = ""
 
         # A subagent finished after the parent's last completed run, or its completion is still being delivered
         # to wake the parent; keep the parent in 'working' so it never flashes 'done' mid-handoff.
@@ -964,7 +1149,8 @@ def _collect_t3_agents(
         )
         sub_waking = (waking_children > 0) or (pending_outbox > 0) or recent_sub_handoff
 
-        if pending_reqs > 0 or user_action_bg > 0:
+        pending_turn_items_total = pending_secret_items + pending_link_items
+        if pending_reqs > 0 or pending_turn_items_total > 0 or user_action_bg > 0:
             status = "waiting"
             if pending_reqs > 0:
                 from_child = pending_child_reqs >= pending_reqs
@@ -975,11 +1161,22 @@ def _collect_t3_agents(
                 else:
                     detail = f"{pending_reqs} pending approval"
                 ref_ts = pending_since_ts or updated_ts
+                event_ts = ref_ts
+            elif pending_turn_items_total > 0:
+                from_child_it = pending_child_items >= pending_turn_items_total
+                if pending_secret_items > 0:
+                    detail = "Subagent needs secret" if from_child_it else "Needs secret"
+                else:
+                    detail = "Subagent needs link confirmation" if from_child_it else "Needs link confirmation"
+                ref_ts = pending_item_since_ts or updated_ts
+                event_ts = ref_ts
             else:
                 from_child_bg = child_user_action_bg >= user_action_bg
                 detail = "Subagent needs your action" if from_child_bg else "Needs your action"
-                ref_ts = updated_ts
-            event_ts = ref_ts
+                # Use the task's own timestamp when available; never fall back to volatile thread updated_at as eventTs
+                ref_ts = user_action_since_ts or updated_ts
+                event_ts = user_action_since_ts
+                episode_key = f"bg_ua:{user_action_ids}" if user_action_ids else ""
         elif run_status in ("running", "starting", "preparing", "queued", "waiting"):
             status = "working"
             if active_children > 0:
@@ -1052,6 +1249,7 @@ def _collect_t3_agents(
                 "threadId": r["thread_id"],
                 "updatedAt": ref_ts,
                 "eventTs": event_ts,
+                "episodeKey": episode_key,
             }
         )
     return agents, True
@@ -1238,7 +1436,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
 
         new_map: dict[str, Any] = {}
         nudges: list[dict[str, Any]] = []
-        warm_state = bool(prev_map) and not stale_commit
+        warm_state = ("last_commit_at" in state) and not stale_commit
 
         for a in raw_agents:
             aid = a["id"]
@@ -1247,13 +1445,14 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             prev_st = prev.get("status", "")
             status_since = float(prev.get("status_since", 0) or 0)
             prev_event_ts = float(prev.get("event_ts", 0) or 0)
+            prev_episode_key = str(prev.get("episode_key", "") or "")
             last_nudged = float(prev.get("last_nudged", 0) or 0)
             renudge_count = int(prev.get("renudge_count", 0) or 0)
             acked_status = prev.get("acked_status", "")
             acked_at = max(float(prev.get("acked_at", 0) or 0), float(acked_map.get(aid, 0) or 0))
             live_alert = bool(prev.get("live_alert", False))
 
-            if a["source"] in ("terminal", "herdr") and prev_st == "working" and st == "idle":
+            if a["source"] in ("terminal", "herdr") and prev_st == "working" and st == "idle" and not a.get("suppressIdleDone"):
                 st = "done"
                 a["status"] = "done"
 
@@ -1268,19 +1467,26 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 st = "done"
                 a["status"] = "done"
 
-            # Real episode timestamp (T3 pending_since / completed_at / error_at, or hook ts); 0 for synthetic now
+            # Real episode timestamp (T3 pending_since / completed_at / error_at, or hook ts); 0 for synthetic/un-timestamped
+            has_explicit_event_ts = "eventTs" in a
             event_ts = float(a.get("eventTs", 0) or 0)
-            if event_ts <= 0 and a["source"] == "t3" and st in ("waiting", "done", "error") and a.get("updatedAt"):
+            if not has_explicit_event_ts and a["source"] == "t3" and st in ("waiting", "done", "error") and a.get("updatedAt"):
                 event_ts = float(a["updatedAt"])
+            episode_key = str(a.get("episodeKey", "") or "")
 
             same_status_new_episode = (
                 bool(prev_st)
                 and st == prev_st
                 and st in ("waiting", "done", "error")
-                and event_ts > 0
                 and (
-                    (prev_event_ts > 0 and event_ts > prev_event_ts + 1.0)
-                    or (prev_event_ts == 0 and event_ts > max(status_since, acked_at) + 1.0)
+                    (
+                        event_ts > 0
+                        and (
+                            (prev_event_ts > 0 and event_ts > prev_event_ts + 1.0)
+                            or (prev_event_ts == 0 and event_ts > max(status_since, acked_at) + 1.0)
+                        )
+                    )
+                    or (bool(episode_key) and bool(prev_episode_key) and episode_key != prev_episode_key)
                 )
             )
 
@@ -1432,6 +1638,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 "status": st,
                 "status_since": status_since,
                 "event_ts": event_ts,
+                "episode_key": episode_key,
                 "last_nudged": last_nudged,
                 "renudge_count": renudge_count,
                 "acked_status": acked_status,

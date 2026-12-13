@@ -11,6 +11,7 @@ Scope {
 
     property bool paused: false
     property bool soundEnabled: true
+    property bool hudEnabled: false
 
     signal hudTriggered(string summary, int value, string iconPath)
     signal terminalAgentHint()
@@ -337,22 +338,33 @@ Scope {
         if (isSysNotice) return false
 
         const tracked = (typeof Swarm !== "undefined" && Swarm && Swarm.trackedKinds) ? Swarm.trackedKinds : ({})
+        const isNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(combined)
+        const isError = /\b(failed|error|crash|crashed|disconnected)\b/.test(combined)
+        const isCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(combined)
 
         if (directAgent) {
-            if (matchesActiveOrRecentAgentToast(summary, body)) return true
-            if (!tracked[directKind]) return false
-            return /\b(complete|completed|done|finished|ready|waiting|input|approval|permission|turn|failed|error|thread)\b/.test(combined)
+            if (directKind === "t3") {
+                if (matchesActiveOrRecentAgentToast(summary, body)) return true
+                if (!tracked["t3"]) return false
+                return isCompletion || isNeedsInput || isError
+            }
+            // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
+            // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.
+            if (isNeedsInput) return matchesActiveWaitingAgentToast(summary, body)
+            if (isError) return matchesActiveErrorAgentToast(summary, body)
+            if (isCompletion) return matchesActiveOrRecentAgentToast(summary, body)
+            return false
         }
 
-        const isNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
-        const isCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
-        if (isNeedsInput) {
+        const bNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
+        const bCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
+        if (bNeedsInput) {
             return matchesActiveWaitingAgentToast(summary, body)
         }
 
         if (matchesActiveOrRecentAgentToast(summary, body)) return true
 
-        if (isCompletion) {
+        if (bCompletion) {
             const matchedKind = detectTerminalAgentKind(b, rawBody)
             if (matchedKind && tracked[matchedKind]) return true
         }
@@ -360,13 +372,16 @@ Scope {
     }
 
     function sanitizeOsBody(raw) {
-        const esc = (raw || "")
-            .replace(/&/g, "&amp;")
+        let s = String(raw || "").replace(/[\uE000\uE001]/g, "")
+        // Protect only exact parameterless b/i/u/br tags before escaping
+        s = s.replace(/<(\/?)(b|i|u)>/gi, "\uE000$1$2\uE001")
+        s = s.replace(/<br\s*\/?>/gi, "\uE000br/\uE001")
+        // Escape bare '&' (preserving already-valid HTML entities like &amp; and &#39;) and all '<' / '>'
+        s = s
+            .replace(/&(?!#(?:\d+|x[0-9a-fA-F]+);|[a-zA-Z]{2,8};)/g, "&amp;")
             .replace(/</g, "&lt;")
             .replace(/>/g, "&gt;")
-        return esc
-            .replace(/&lt;(\/?)(b|i|u)&gt;/gi, "<$1$2>")
-            .replace(/&lt;br\s*\/?&gt;/gi, "<br/>")
+        return s.replace(/\uE000/g, "<").replace(/\uE001/g, ">")
     }
 
     function osMatchesAgentSummary(osSummary, osBody, agentSummary) {
@@ -383,6 +398,16 @@ Scope {
         for (let i = 0; i < activeModel.count; i++) {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0 && row.sticky && row.tone === "attention" && !row.dismissing) {
+                if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
+            }
+        }
+        return false
+    }
+
+    function matchesActiveErrorAgentToast(osSummary, osBody) {
+        for (let i = 0; i < activeModel.count; i++) {
+            const row = activeModel.get(i)
+            if (row.agentId && row.agentId.length > 0 && row.sticky && row.tone === "error" && !row.dismissing) {
                 if (osMatchesAgentSummary(osSummary, osBody, row.summary)) return true
             }
         }
@@ -487,7 +512,7 @@ Scope {
             replacedOs = retireMatchingOsDuplicates(entry.summary)
         }
         if (paused) {
-            if ((entry.sticky && entry.agentId) || entry.kind === "critical" || entry.kind === "error") {
+            if ((entry.sticky && entry.agentId) || entry.kind === "critical" || entry.kind === "error" || entry.kind === "ai") {
                 queueEntry(entry)
             }
             return
@@ -522,13 +547,42 @@ Scope {
                 return !same
             }
         }
-        // Stack cap: evict the oldest transient card first, sticky ones last
+        // Stack cap: evict the oldest transient card first; never permanently drop sticky blocked-agent cards
         while (activeModel.count >= 5) {
             let victim = -1
             for (let i = activeModel.count - 1; i >= 0; i--) {
                 if (!activeModel.get(i).sticky) { victim = i; break }
             }
-            if (victim < 0) victim = activeModel.count - 1
+            if (victim < 0) {
+                // All 5 visible cards are sticky: queue a non-sticky newcomer, or queue the oldest sticky card
+                if (!entry.sticky) {
+                    queueEntry(entry)
+                    return false
+                }
+                victim = activeModel.count - 1
+                const vrow = activeModel.get(victim)
+                queueEntry({
+                    nid: vrow.nid,
+                    appName: vrow.appName,
+                    summary: vrow.summary,
+                    body: vrow.body,
+                    kind: vrow.kind,
+                    iconSource: vrow.iconSource,
+                    timeoutMs: vrow.timeoutMs,
+                    dismissing: false,
+                    hasActions: vrow.hasActions,
+                    agentId: vrow.agentId,
+                    timestamp: vrow.timestamp,
+                    tone: vrow.tone,
+                    tool: vrow.tool,
+                    context: vrow.context,
+                    detail: vrow.detail,
+                    sticky: true,
+                    rev: 0
+                })
+                activeModel.remove(victim)
+                break
+            }
             removeById(activeModel.get(victim).nid, true, true)
         }
         activeModel.insert(0, entry)
@@ -742,7 +796,7 @@ Scope {
             if (!n) return
 
             const hints = n.hints || {}
-            if (hints["value"] !== undefined && hints["value"] !== null) {
+            if (notifScope.hudEnabled && hints["value"] !== undefined && hints["value"] !== null) {
                 const v = Number(hints["value"])
                 if (!isNaN(v)) {
                     notifScope.hudTriggered(n.summary || n.appName || "", v, n.appIcon || n.image || "")

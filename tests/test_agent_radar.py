@@ -822,6 +822,137 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(by2["t3:th-old20"]["status"], "idle")
                 self.assertEqual(snap2["nudges"], [])
 
+    def test_round3_turn_items_pr_watch_nested_term_shared_pid_and_empty_warm(self) -> None:
+        now = time.time()
+        # 1. Nested terminal barrier: kitty A -> zsh -> kitty B -> zsh -> claude MUST NOT duplicate onto kitty A
+        clients_nested = [
+            {"class": "kitty", "address": "0xA", "workspace": {"id": 1}, "title": "zsh", "pid": 100},
+            {"class": "kitty", "address": "0xB", "workspace": {"id": 2}, "title": "Fix bug", "pid": 200},
+        ]
+        children_nested = {100: [101], 101: [200], 200: [201], 201: [202]}
+        info_nested = {
+            100: ("kitty", "kitty", "/tmp"),
+            101: ("zsh", "zsh", "/tmp"),
+            200: ("kitty", "kitty", "/tmp"),
+            201: ("zsh", "zsh", "/tmp"),
+            202: ("claude", "/usr/bin/claude", "/home/dev/app"),
+        }
+        hook_nested = {"kind": "claude", "status": "waiting", "ts": now - 3, "message": "Approve", "cwd": "/home/dev/app", "agent_pid": 202, "ancestors": [100, 101, 200, 201, 202]}
+        agents_nested, _ = ar.collect_terminal_agents(clients_nested, children_nested, info_nested, [hook_nested], now)
+        self.assertEqual([a["id"] for a in agents_nested], ["win:0xB"])
+        self.assertEqual(agents_nested[0]["status"], "waiting")
+
+        # 2. Shared-PID: two Claude windows with unbound waiting hook MUST NOT infer Done, and surfaces waiting row
+        #    PLUS Codex CLI in shared-PID terminal stays detected after spinner stops via prev_map
+        clients_sh = [
+            {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 2}, "title": "✳ Fix login bug", "pid": 500},
+            {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "✳ Refactor auth", "pid": 500},
+            {"class": "com.mitchellh.ghostty", "address": "0x3", "workspace": {"id": 3}, "title": "myrepo", "pid": 500},
+        ]
+        children_sh = {500: [501, 502, 503]}
+        info_sh = {
+            500: ("ghostty", "ghostty", "/tmp"),
+            501: ("claude", "/usr/bin/claude", "/home/dev/repo-x"),
+            502: ("claude", "/usr/bin/claude", "/home/dev/repo-y"),
+            503: ("codex", "/usr/bin/codex", "/home/dev/myrepo"),
+        }
+        prev_sh = {
+            "win:0x1": {"kind": "claude", "status": "working", "status_since": now - 20},
+            "win:0x3": {"kind": "codex", "status": "working", "status_since": now - 20},
+        }
+        unbound_wait_hook = {"kind": "claude", "status": "waiting", "ts": now - 2, "message": "Approve Bash", "cwd": "/home/dev/repo-x", "agent_pid": 501, "ancestors": [500, 501]}
+        agents_sh, _ = ar.collect_terminal_agents(clients_sh, children_sh, info_sh, [unbound_wait_hook], now, prev_map=prev_sh)
+        by_sh = {a["id"]: a for a in agents_sh}
+        self.assertIn("win:0x3", by_sh)
+        self.assertEqual(by_sh["win:0x3"]["kind"], "codex")
+        self.assertTrue(by_sh["win:0x1"]["suppressIdleDone"])
+        self.assertIn("hook:claude:501", by_sh)
+        self.assertEqual(by_sh["hook:claude:501"]["status"], "waiting")
+
+        # 3. T3 secret_request / link_request, PR watch, stable user_action_bg without timestamp, and empty-snapshot warm start
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                  provider_thread_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  status TEXT,
+                  updated_at TEXT,
+                  payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                  turn_item_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  run_id TEXT,
+                  type TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  updated_at TEXT
+                );
+                """
+            )
+            # Active run with waiting secret_request -> waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-sec', 'p1', 'Secret Thread', 'antigravity', ?, NULL, NULL, '{}', NULL)", (iso_ago(10),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-sec', 'th-sec', 1, 'running', ?, NULL)", (iso_ago(20),))
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-sec', 'th-sec', 'r-sec', 'secret_request', 'waiting', ?)", (iso_ago(5),))
+            # Completed run with waiting link_request -> waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-lnk', 'p1', 'Link Thread', 'antigravity', ?, NULL, NULL, '{}', NULL)", (iso_ago(15),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-lnk', 'th-lnk', 1, 'completed', ?, ?)", (iso_ago(30), iso_ago(15)))
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-lnk', 'th-lnk', 'r-lnk', 'link_request', 'waiting', ?)", (iso_ago(12),))
+            # Completed run with active PR watch -> working
+            pr_payload = json.dumps({"pullRequests": [{"host": "github.com", "repository": "a/b", "number": 7, "watch": {"until": "merged", "checksPending": True}}]})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-pr', 'p1', 'PR Watch', 'antigravity', ?, NULL, NULL, ?, NULL)", (iso_ago(25), pr_payload))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-pr', 'th-pr', 1, 'completed', ?, ?)", (iso_ago(40), iso_ago(25)))
+            # Un-timestamped needsUserAction bg task whose thread updated_at bumps -> MUST NOT re-fire after ack
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-ua2', 'p1', 'Stable UA', 'antigravity', ?, NULL, NULL, '{}', 'pt-ua2')", (iso_ago(30),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-ua2', 'th-ua2', 1, 'completed', ?, ?)", (iso_ago(50), iso_ago(30)))
+            conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-ua2', 'th-ua2', 'idle', ?, ?)", (iso_ago(30), json.dumps({"pendingBackgroundTasks": [{"taskId": "same-task", "kind": "command", "awaited": True, "needsUserAction": True}]})))
+            conn.commit()
+            conn.close()
+
+            with (
+                mock.patch.object(ar, "T3_DB", db),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                # Empty cold start commits last_commit_at
+                with mock.patch.object(ar, "_collect_all_raw", return_value=({"t3": [], "terminal": [], "herdr": []}, {"t3": True, "terminal": True, "herdr": True}, "", "")):
+                    snap0 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(snap0["agents"], [])
+
+                # Next poll sees the first blocked agent -> MUST immediately nudge (warm_state uses last_commit_at)
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                    mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                    mock.patch.object(ar, "load_hooks", return_value=[]),
+                    mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                ):
+                    snap1 = ar.build_snapshot(emit_nudges=True)
+                    by1 = {a["id"]: a for a in snap1["agents"]}
+                    self.assertEqual(by1["t3:th-sec"]["status"], "waiting")
+                    self.assertEqual(by1["t3:th-lnk"]["status"], "waiting")
+                    self.assertEqual(by1["t3:th-pr"]["status"], "working")
+                    self.assertEqual(by1["t3:th-ua2"]["status"], "waiting")
+                    self.assertIn("t3:th-sec", {n["agentId"] for n in snap1["nudges"]})
+
+                    # Ack th-ua2, then bump thread updated_at by 10s -> MUST NOT re-fire or un-ack
+                    ar.cmd_ack("t3:th-ua2")
+                    c2 = sqlite3.connect(db)
+                    c2.execute("UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id='th-ua2'", (iso_ago(1),))
+                    c2.commit()
+                    c2.close()
+                    snap2 = ar.build_snapshot(emit_nudges=True)
+                    self.assertNotIn("t3:th-ua2", {n["agentId"] for n in snap2["nudges"]})
+                    by2 = {a["id"]: a for a in snap2["agents"]}
+                    self.assertTrue(by2["t3:th-ua2"]["acked"])
+
 
 if __name__ == "__main__":
     unittest.main()
