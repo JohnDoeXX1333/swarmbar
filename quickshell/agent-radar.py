@@ -315,6 +315,38 @@ def get_descendants(
 
 # Hook store
 
+REJECTION_PREFIXES = ("[Request interrupted by user", "The user doesn't want to proceed")
+
+
+def _prompt_answer(transcript: str, since: float) -> str:
+    """Esc and "No" fire no hook, so read the answer to a permission prompt from the transcript.
+
+    Returns "idle" (turn interrupted), "working" (rejected with instructions, or Claude went on) or "".
+    """
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 65536))
+            lines = fh.read().splitlines()
+    except OSError:
+        return ""
+    answer = ""
+    for line in lines:
+        try:
+            d = json.loads(line)
+            if d.get("type") not in ("user", "assistant") or parse_iso(d.get("timestamp")) < since - 1:
+                continue
+            content = (d.get("message") or {}).get("content")
+            parts = content if isinstance(content, list) else [{"text": content}]
+            texts = [str(c.get("text") or c.get("content") or "") for c in parts if isinstance(c, dict)]
+        except Exception:
+            continue
+        if d["type"] == "user" and any(t.startswith(REJECTION_PREFIXES) for t in texts):
+            answer = "working" if any("the user said:" in t for t in texts) else "idle"
+        elif answer:
+            answer = "working"
+    return answer
+
+
 def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, Any]]:
     if not HOOKS_DIR.exists():
         return []
@@ -331,6 +363,11 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             if agent_pid > 1 and live_pids is not None and agent_pid not in live_pids:
                 p.unlink(missing_ok=True)
                 continue
+            # Subagent prompts report their answer through PostToolUse / PostToolBatch instead
+            if d.get("status") == "waiting" and not d.get("waiting_agent_id") and d.get("transcript_path"):
+                answer = _prompt_answer(str(d["transcript_path"]), ts)
+                if answer:
+                    d.update(status=answer, message="")
             out.append(d)
         except Exception:
             continue
@@ -593,7 +630,7 @@ def detect_agent_in_window(
     return None
 
 
-BRAILLE_SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff]\s+")
+SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff◐◓◑◒]\s+")
 
 
 def _title_shows_agent(title: str, kind: str, cwd: str) -> bool:
@@ -691,6 +728,14 @@ def collect_terminal_agents(
     now: float,
     prev_map: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    # A `claude -p` in another tab or split must not report as the interactive session beside it
+    hooks = [
+        h for h in hooks
+        if not (
+            int(h.get("agent_pid") or 0) in info
+            and _is_oneshot_agent_cmd(str(h.get("kind") or "claude"), info[int(h["agent_pid"])][1])
+        )
+    ]
     agents: list[dict[str, Any]] = []
     t3_window: dict[str, Any] = {}
     herdr_window: dict[str, Any] = {}
@@ -753,7 +798,7 @@ def collect_terminal_agents(
             shared_windows_by_pid.setdefault(win_pid, []).append({"addr": addr, "ws": ws, "title": title})
             det = detect_agent_in_window(title, [])
             if not det:
-                if has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()):
+                if has_spinner(title) and SPINNER_START_RE.match((title or "").lstrip()):
                     shared_spinner_windows.append(
                         {
                             "addr": addr,
@@ -1090,8 +1135,6 @@ def collect_terminal_agents(
             h_anc = {int(x) for x in h.get("ancestors", []) if x}
             if h_apid:
                 if (h_anc - {h_apid}) & all_agent_pids:
-                    continue
-                if h_apid in info and _is_oneshot_agent_cmd(kind, info[h_apid][1]):
                     continue
                 # Keep only the newest hook record per live agent_pid (drop superseded sessions)
                 if h_apid in seen_agent_pids:
@@ -1665,6 +1708,9 @@ def _collect_t3_agents(
                     WHERE m.message_id = json_extract(r.payload_json, '$.userMessageId')
                       AND json_extract(m.payload_json, '$.delegatedCompletion') IS NULL
                       AND json_extract(m.payload_json, '$.notification.outcome') = 'updated'
+                      AND json_extract(m.payload_json, '$.notification.source.kind')
+                          IN ('background_task', 'background_command', 'command', 'monitor')
+                      AND json_extract(m.payload_json, '$.notification.source.work') IS NULL
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_messages m2
@@ -2676,9 +2722,17 @@ def cmd_hook(event: str) -> None:
     hook_tool = str(payload.get("tool_name") or "").strip()
     hook_agent_id = str(payload.get("agent_id") or payload.get("agentId") or "").strip()
     is_subagent_hook = bool(hook_agent_id)
-    if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "working", "start"):
+    from_request = ev == "permissionrequest"
+    if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "posttoolbatch", "working", "start"):
         status = "working"
         message = f"Running {hook_tool}" if hook_tool else "Working"
+    elif from_request:
+        status = "waiting"
+        waiting_tool = hook_tool
+        message = {
+            "AskUserQuestion": "Claude has a question for you",
+            "ExitPlanMode": "Claude's plan is ready for review",
+        }.get(hook_tool, f"Claude needs your permission to use {hook_tool or 'a tool'}")
     elif ev in ("notification", "waiting", "permission"):
         ntype = (payload.get("notification_type") or "").lower()
         msg = (payload.get("message") or "").strip()
@@ -2729,6 +2783,8 @@ def cmd_hook(event: str) -> None:
         "message": message[:120],
         "waiting_tool": waiting_tool[:64],
         "waiting_agent_id": hook_agent_id[:64] if status == "waiting" else "",
+        "from_request": from_request,
+        "transcript_path": str(payload.get("transcript_path") or ""),
         "cwd": cwd,
         "pid": os.getppid(),
         "agent_pid": agent_pid,
@@ -2744,11 +2800,20 @@ def cmd_hook(event: str) -> None:
         try:
             now_ts = time.time()
             rec["ts"] = now_ts
+            prev: dict[str, Any] = {}
             try:
                 if target.exists():
                     prev = json.loads(target.read_text(encoding="utf-8"))
                     if float(prev.get("ts", 0)) > now_ts:
                         return
+                    if prev.get("status") == "waiting":
+                        subagent_asked = bool(prev.get("waiting_agent_id"))
+                        # The delayed Notification lacks agent_id, so it must not replace the request
+                        if ev == "notification" and status == "waiting" and prev.get("from_request"):
+                            return
+                        # The main turn ending or idling leaves a background subagent's prompt open
+                        if subagent_asked and not is_subagent_hook and (ev == "stop" or status == "idle"):
+                            return
                     # Preserve an unread 'done' record when Claude fires its 60s idle_prompt reminder
                     if (
                         ev in ("notification", "waiting", "permission")
@@ -2775,6 +2840,10 @@ def cmd_hook(event: str) -> None:
                                 return
             except Exception:
                 pass
+            if ev == "posttoolbatch" and (
+                prev.get("status") != "waiting" or str(prev.get("waiting_agent_id") or "") != hook_agent_id
+            ):
+                return
             _atomic_write_json(target, rec)
             wrote = True
         finally:

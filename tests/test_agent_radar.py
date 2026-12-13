@@ -2147,6 +2147,112 @@ class SwarmbarRegressionTests(unittest.TestCase):
             self.assertEqual((got["t3:forked"], got["t3:orig"]), ("waiting", "done"))
             conn.close()
 
+    def test_round15_oneshot_tab_half_circle_spinner_system_wake_and_prompt_resolution(self) -> None:
+        now = time.time()
+
+        def win(addr: str, title: str, pid: int) -> dict:
+            return {"class": "com.mitchellh.ghostty", "address": addr, "workspace": {"id": 1}, "title": title, "pid": pid}
+
+        # 1. `claude -p` in another tab of the same window is not the interactive session's activity
+        children = {100: [101, 103], 101: [102], 103: [104]}
+        info = {101: ("zsh", "zsh", "/home/u/proj"), 102: ("claude", "claude", "/home/u/proj"),
+                103: ("zsh", "zsh", "/home/u/proj"), 104: ("claude", "claude\x00-p\x00summarize", "/home/u/proj")}
+        oneshot = {"kind": "claude", "status": "done", "ts": now - 2, "message": "", "cwd": "/home/u/proj",
+                   "agent_pid": 104, "ancestors": [104, 103, 100]}
+        agents, _ = ar.collect_terminal_agents([win("0xA", "✳ Task", 100)], children, info, [oneshot], now)
+        self.assertEqual([(a["agentPid"], a["status"]) for a in agents], [(102, "idle")])
+
+        # 2. Claude's half-circle spinner beats a shell titled with the folder
+        children = {500: [501, 502], 501: [600]}
+        info = {501: ("zsh", "zsh", "/home/u/webapp"), 600: ("claude", "claude", "/home/u/webapp"),
+                502: ("zsh", "zsh", "/home/u/webapp")}
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xCLAUDE", "◐ Fix checkout bug", 500), win("0xSHELL", "u@host:~/webapp", 500)],
+            children, info, [], now,
+        )
+        self.assertEqual([(a["address"], a["status"]) for a in agents], [("0xCLAUDE", "working")])
+
+        # 3. Only background work counts as a wake-up run, as in T3: a "system" one is a normal finish
+        with tempfile.TemporaryDirectory() as td:
+            for source, want in (("system", "done"), ("monitor", "working")):
+                db = Path(td) / f"{source}.sqlite"
+                conn = make_t3_db(db)
+                conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+                conn.execute("ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT")
+                conn.executescript(
+                    """
+                    CREATE TABLE orchestration_v2_projection_messages
+                      (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, payload_json TEXT);
+                    CREATE TABLE orchestration_v2_projection_provider_threads
+                      (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+                    """
+                )
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES "
+                             "('th','p1','Task','claude',?,NULL,NULL,'{}','pt')", (iso_ago(20),))
+                conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r2','th',2,'completed',?,?,?)",
+                             (iso_ago(60), iso_ago(20), json.dumps({"userMessageId": "wake"})))
+                conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('wake','th','r2',?)",
+                             (json.dumps({"createdBy": "agent", "notification": {"source": {"kind": source}, "outcome": "updated"}}),))
+                conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt','th','idle',?,?)",
+                             (iso_ago(20), json.dumps({"pendingBackgroundTasks": [{"taskId": "m1", "kind": "monitor"}]})))
+                conn.commit()
+                conn.close()
+                with mock.patch.object(ar, "T3_DB", db):
+                    rows, ok = ar._collect_t3_agents({}, time.time(), {})
+                self.assertTrue(ok)
+                self.assertEqual([a["status"] for a in rows], [want], source)
+
+        # 4. Permission prompts clear however they are answered (payload order as sent by Claude Code 2.1.346)
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "hooks"
+            transcript = Path(td) / "session.jsonl"
+            transcript.write_text("")
+            with mock.patch.object(ar, "HOOKS_DIR", hdir), mock.patch.object(ar, "signal_waybar"):
+                def fire(ev: str, sid: str, **payload) -> dict:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(
+                        {"session_id": sid, "transcript_path": str(transcript), **payload})
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    path = hdir / f"{sid}.json"
+                    return json.loads(path.read_text()) if path.exists() else {}
+
+                note = {"notification_type": "permission_prompt", "message": "Claude needs your permission"}
+                # Background subagent asks; the main turn stops and the id-less notification follows
+                asked = fire("permissionrequest", "sub", tool_name="Write", agent_id="a1")
+                self.assertEqual((asked["status"], asked["waiting_agent_id"]), ("waiting", "a1"))
+                self.assertEqual(fire("stop", "sub")["status"], "waiting")
+                late = fire("notification", "sub", **note)
+                self.assertEqual((late["waiting_agent_id"], late["ts"]), ("a1", asked["ts"]))
+                self.assertEqual(fire("posttoolbatch", "sub")["status"], "waiting")  # main agent's own batch
+                self.assertEqual(fire("posttooluse", "sub", tool_name="Write", agent_id="a1")["status"], "working")
+
+                # A denied tool only ever produces the batch event, after unrelated tools of that batch
+                fire("permissionrequest", "main", tool_name="Bash")
+                self.assertEqual(fire("posttooluse", "main", tool_name="Read")["status"], "waiting")
+                self.assertEqual(fire("posttoolbatch", "main")["status"], "working")
+                self.assertEqual(fire("stop", "main")["status"], "done")
+                self.assertEqual(fire("posttoolbatch", "main")["status"], "done")
+
+                # Esc or "No" fires no hook at all: only the transcript records it
+                fire("permissionrequest", "esc", tool_name="Bash")
+                loaded = {h["session_id"]: h["status"] for h in ar.load_hooks(time.time())}
+                self.assertEqual(loaded["esc"], "waiting")
+
+                def entry(offset: float, text: str) -> str:
+                    at = datetime.fromtimestamp(time.time() + offset, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                    return json.dumps({"type": "user", "timestamp": at, "message": {"content": [
+                        {"type": "tool_result", "content": text, "is_error": True}]}}) + "\n"
+
+                rejected = "The user doesn't want to proceed with this tool use. The tool use was rejected"
+                transcript.write_text(entry(-600, rejected))
+                loaded = {h["session_id"]: h["status"] for h in ar.load_hooks(time.time())}
+                self.assertEqual(loaded["esc"], "waiting")  # an older rejection is not this prompt's answer
+                transcript.write_text(entry(-600, rejected) + entry(1, rejected))
+                loaded = {h["session_id"]: h["status"] for h in ar.load_hooks(time.time())}
+                self.assertEqual(loaded["esc"], "idle")
+
 
 if __name__ == "__main__":
     unittest.main()
