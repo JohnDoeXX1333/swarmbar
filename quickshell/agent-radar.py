@@ -578,7 +578,7 @@ def detect_agent_in_window(
 ) -> tuple[str, int, str] | None:
     for pid, comm, cmd, cwd in descendants:
         kind = _detect_proc_kind(comm, cmd)
-        if kind:
+        if kind and not _is_oneshot_agent_cmd(kind, cmd):
             return (kind, pid, cwd)
 
     t = (title or "").strip()
@@ -594,6 +594,35 @@ def detect_agent_in_window(
 
 
 BRAILLE_SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff]\s+")
+
+
+def _title_shows_agent(title: str, kind: str, cwd: str) -> bool:
+    """Whether a window title is this agent's own, not another tab's or split's."""
+    if has_spinner(title):
+        return True
+    det = detect_agent_in_window(title, [])
+    if det and det[0] == kind:
+        return True
+    t = (title or "").strip().lower()
+    return t.startswith(kind) or (bool(cwd) and t == Path(cwd).name.lower())
+
+
+def _wait_owner_sql(alias: str, own_id: str) -> str:
+    """Thread that shows a wait: subagents roll up to the root, side chats to the thread they were opened from."""
+    pj = f"{alias}.payload_json"
+    rel = f"json_extract({pj}, '$.lineage.relationshipToParent')"
+    root = f"json_extract({pj}, '$.lineage.rootThreadId')"
+    parent = f"json_extract({pj}, '$.lineage.parentThreadId')"
+    return (
+        f"CASE WHEN {rel} = 'subagent' THEN COALESCE({root}, {parent}, {own_id}) "
+        f"WHEN COALESCE(json_extract({pj}, '$.lineage.sideChat'), 0) = 1 THEN COALESCE("
+        "(SELECT json_extract(sp.payload_json, '$.lineage.rootThreadId') "
+        "FROM orchestration_v2_projection_threads sp "
+        f"WHERE sp.thread_id = {parent} "
+        "AND json_extract(sp.payload_json, '$.lineage.relationshipToParent') = 'subagent'), "
+        f"{parent}, {root}, {own_id}) "
+        f"ELSE {own_id} END"
+    )
 
 
 def _all_agent_desc_pids(descendants: list[tuple[int, str, str, str]]) -> set[int]:
@@ -791,6 +820,7 @@ def collect_terminal_agents(
                 idx_a
                 for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents)
                 if acwd and acwd != home and _title_matches_cwd_base(title, Path(acwd).name)
+                and _title_shows_agent(title, _akind, acwd)
             ]
             primary_idx = matching_idxs[0] if len(matching_idxs) == 1 else -1
             for idx_a, (apid, akind, acwd) in enumerate(outer_agents):
@@ -831,12 +861,17 @@ def collect_terminal_agents(
         pid_set = {win_pid} | {d[0] for d in desc}
         if agent_pid:
             pid_set.add(agent_pid)
+        # With a second tab or split (one child shell each), another pane's title says nothing about this agent
+        hidden = len(children.get(win_pid, [])) > 1 and not _title_shows_agent(title, kind, cwd)
+        own_title = (Path(cwd).name if cwd and cwd != home else kind.capitalize()) if hidden else title
         pending_rows.append(
             {
                 "row_id": single_row_id,
                 "addr": addr,
                 "ws": ws,
-                "title": title,
+                "title": own_title,
+                "ambiguous_address": hidden,
+                "hidden": hidden,
                 "win_pid": win_pid,
                 "shared_pid": False,
                 "kind": kind,
@@ -848,59 +883,69 @@ def collect_terminal_agents(
             }
         )
 
-    # Pass 1b: match unclaimed windows on shared-PID terminals by exact cwd basename before spinner/prev_kind
+    # Pass 1b: match unclaimed windows on shared-PID terminals by exact cwd basename. Spinner windows go
+    # first, then unnamed spinners (1b2), so a shell titled with the folder cannot take a busy agent.
     used_shared_apids: set[int] = set()
-    for win_pid, outer_agents in shared_outer_by_pid.items():
-        by_kind: dict[str, list[tuple[int, str]]] = {}
-        for apid, akind, acwd in outer_agents:
-            by_kind.setdefault(akind, []).append((apid, acwd))
-        wins = shared_windows_by_pid.get(win_pid, [])
-        if not wins:
-            continue
-        for akind, proc_list in by_kind.items():
-            claimed = shared_claimed.get((win_pid, akind), 0)
-            needed = len(proc_list) - claimed
-            if needed <= 0:
+    spinner_addrs = {sw["addr"] for sw in shared_spinner_windows}
+
+    def bind_by_folder(spinners: bool) -> None:
+        for win_pid, outer_agents in shared_outer_by_pid.items():
+            by_kind: dict[str, list[tuple[int, str]]] = {}
+            for apid, akind, acwd in outer_agents:
+                by_kind.setdefault(akind, []).append((apid, acwd))
+            wins = shared_windows_by_pid.get(win_pid, [])
+            if not wins:
                 continue
-            bases = Counter(Path(c).name for _a, c in proc_list if c and c != home)
-            for apid, acwd in proc_list:
+            for akind, proc_list in by_kind.items():
+                claimed = shared_claimed.get((win_pid, akind), 0)
+                needed = len(proc_list) - claimed
                 if needed <= 0:
-                    break
-                base = Path(acwd).name if acwd and acwd != home else ""
-                if not base or bases[base] > 1:
                     continue
-                # Skip if a claimed window of this kind already matches this cwd basename
-                if claimed > 0 and any(
-                    r["win_pid"] == win_pid and r["kind"] == akind and _title_matches_cwd_base(r["title"], base)
-                    for r in pending_rows
-                ):
-                    continue
-                matching = [
-                    w for w in wins
-                    if w["addr"] not in claimed_addrs and _title_matches_cwd_base(w["title"], base)
-                ]
-                matched_win = matching[0] if len(matching) == 1 else None
-                if matched_win is not None:
-                    sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
-                    claimed_addrs.add(matched_win["addr"])
-                    used_shared_apids.add(apid)
-                    shared_claimed[(win_pid, akind)] = shared_claimed.get((win_pid, akind), 0) + 1
-                    needed -= 1
-                    pending_rows.append(
-                        {
-                            "addr": matched_win["addr"],
-                            "ws": matched_win["ws"],
-                            "title": matched_win["title"],
-                            "win_pid": win_pid,
-                            "shared_pid": False,
-                            "kind": akind,
-                            "agent_pid": apid,
-                            "cwd": acwd,
-                            "pid_set": sub_pids,
-                            "hook": None,
-                            "suppress_idle_done": False,
-                        }
-                    )
+                bases = Counter(Path(c).name for _a, c in proc_list if c and c != home)
+                for apid, acwd in proc_list:
+                    if needed <= 0:
+                        break
+                    if apid in used_shared_apids:
+                        continue
+                    base = Path(acwd).name if acwd and acwd != home else ""
+                    if not base or bases[base] > 1:
+                        continue
+                    # Skip if a claimed window of this kind already matches this cwd basename
+                    if claimed > 0 and any(
+                        r["win_pid"] == win_pid and r["kind"] == akind and _title_matches_cwd_base(r["title"], base)
+                        for r in pending_rows
+                    ):
+                        continue
+                    matching = [
+                        w for w in wins
+                        if w["addr"] not in claimed_addrs
+                        and (w["addr"] in spinner_addrs) == spinners
+                        and _title_matches_cwd_base(w["title"], base)
+                    ]
+                    matched_win = matching[0] if len(matching) == 1 else None
+                    if matched_win is not None:
+                        sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
+                        claimed_addrs.add(matched_win["addr"])
+                        used_shared_apids.add(apid)
+                        shared_claimed[(win_pid, akind)] = shared_claimed.get((win_pid, akind), 0) + 1
+                        needed -= 1
+                        pending_rows.append(
+                            {
+                                "addr": matched_win["addr"],
+                                "ws": matched_win["ws"],
+                                "title": matched_win["title"],
+                                "win_pid": win_pid,
+                                "shared_pid": False,
+                                "kind": akind,
+                                "agent_pid": apid,
+                                "cwd": acwd,
+                                "pid_set": sub_pids,
+                                "hook": None,
+                                "suppress_idle_done": False,
+                            }
+                        )
+
+    bind_by_folder(True)
 
     # Pass 1b2: resolve remaining unclaimed braille-spinner windows on shared-PID terminals against
     # whichever braille-spinning CLI kind (claude or codex) still has unclaimed live interactive processes.
@@ -935,6 +980,8 @@ def collect_terminal_agents(
                 "suppress_idle_done": False,
             }
         )
+
+    bind_by_folder(False)
 
     # Pass 1c: keep prev_kind fallbacks for remaining unclaimed windows when live CLIs remain
     for fb in shared_fallbacks:
@@ -1262,6 +1309,11 @@ def collect_terminal_agents(
             if not detail:
                 detail = "Action required"
 
+        if row.get("hidden") and not hook:
+            prev_row = prev_lookup.get(row.get("row_id") or f"win:{addr}", {})
+            if prev_row.get("status") == "working":
+                status, detail = "working", "Working"
+
         proj = Path(cwd).name if cwd and cwd != home else ""
         subtitle = detail if (status in ("waiting", "error") and detail) else proj
         agents.append(
@@ -1449,14 +1501,9 @@ def _collect_t3_agents(
         )
 
         pending_bg_cte = (
-            """
+            f"""
             pending_bg_tasks AS (
-              SELECT CASE WHEN json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                            OR COALESCE(json_extract(t2.payload_json, '$.lineage.sideChat'), 0) = 1
-                          THEN COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'),
-                                        json_extract(t2.payload_json, '$.lineage.parentThreadId'),
-                                        t2.thread_id)
-                          ELSE t2.thread_id END AS thread_id,
+              SELECT {_wait_owner_sql('t2', 't2.thread_id')} AS thread_id,
                      SUM(CASE WHEN COALESCE(json_extract(t2.payload_json, '$.lineage.sideChat'), 0) != 1
                                AND (COALESCE(json_extract(bt.value, '$.awaited'), 0) = 1
                                     OR COALESCE(json_extract(bt.value, '$.kind'), '') IN ('subagent', 'background_task'))
@@ -1486,12 +1533,7 @@ def _collect_t3_agents(
               JOIN json_each(pt.payload_json, '$.pendingBackgroundTasks') AS bt
               WHERE t2.deleted_at IS NULL AND t2.archived_at IS NULL
                 AND json_type(pt.payload_json, '$.pendingBackgroundTasks') = 'array'
-              GROUP BY CASE WHEN json_extract(t2.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                              OR COALESCE(json_extract(t2.payload_json, '$.lineage.sideChat'), 0) = 1
-                            THEN COALESCE(json_extract(t2.payload_json, '$.lineage.rootThreadId'),
-                                          json_extract(t2.payload_json, '$.lineage.parentThreadId'),
-                                          t2.thread_id)
-                            ELSE t2.thread_id END
+              GROUP BY {_wait_owner_sql('t2', 't2.thread_id')}
               HAVING holding_bg_cnt > 0 OR monitor_bg_cnt > 0 OR user_action_bg_cnt > 0
             ),
             """
@@ -1574,9 +1616,7 @@ def _collect_t3_agents(
         pending_turn_items_cte = (
             f"""
             pending_turn_items AS (
-              SELECT CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                          THEN COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id)
-                          ELSE ti.thread_id END AS thread_id,
+              SELECT {_wait_owner_sql('tt', 'ti.thread_id')} AS thread_id,
                      SUM(CASE WHEN ti.type = 'secret_request' THEN 1 ELSE 0 END) AS secret_cnt,
                      SUM(CASE WHEN ti.type = 'link_request' THEN 1 ELSE 0 END) AS link_cnt,
                      SUM(CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -1605,9 +1645,7 @@ def _collect_t3_agents(
                   OR (ti.type = 'secret_request' AND ti.thread_id IN (SELECT thread_id FROM active_run_threads))
                 )
                 AND (tt.thread_id IS NULL OR (tt.deleted_at IS NULL AND tt.archived_at IS NULL))
-              GROUP BY CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                            THEN COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id)
-                            ELSE ti.thread_id END
+              GROUP BY {_wait_owner_sql('tt', 'ti.thread_id')}
             ),
             """
             if has_turn_items_tbl
@@ -1677,9 +1715,7 @@ def _collect_t3_agents(
             {pending_bg_cte}
             {pending_turn_items_cte}
             pending_req_counts AS (
-              SELECT CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                          THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
-                          ELSE req.thread_id END AS thread_id,
+              SELECT {_wait_owner_sql('rt', 'req.thread_id')} AS thread_id,
                      COUNT(*) AS cnt,
                      SUM(CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                                AND COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id) != req.thread_id
@@ -1694,9 +1730,7 @@ def _collect_t3_agents(
                 {req_exclude_auth_sql}
                 {req_child_gate_sql}
                 AND (rt.thread_id IS NULL OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL))
-              GROUP BY CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                            THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
-                            ELSE req.thread_id END
+              GROUP BY {_wait_owner_sql('rt', 'req.thread_id')}
             ),
             candidate_ids AS (
               SELECT thread_id FROM active_run_threads

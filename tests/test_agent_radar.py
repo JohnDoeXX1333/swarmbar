@@ -2063,6 +2063,90 @@ class SwarmbarRegressionTests(unittest.TestCase):
                     self.assertEqual([a["id"] for a in snap["agents"] if a["status"] == "done"], ["hook:claude:911"])
                     self.assertEqual([n["agentId"] for n in seen], ["hook:claude:911"])
 
+    def test_round14_oneshot_window_side_chat_waits_spinner_before_folder_and_hidden_tab(self) -> None:
+        now = time.time()
+
+        def win(addr: str, title: str, pid: int) -> dict:
+            return {"class": "com.mitchellh.ghostty", "address": addr, "workspace": {"id": 1}, "title": title, "pid": pid}
+
+        def hook(status: str, apid: int, ancestors: list, cwd: str) -> dict:
+            return {"kind": "claude", "status": status, "ts": now - 2, "message": "Approve", "cwd": cwd,
+                    "agent_pid": apid, "ancestors": ancestors}
+
+        # 1. A script running `claude -p` in its own window is not an agent session
+        children = {100: [101], 101: [102], 102: [103]}
+        info = {101: ("zsh", "zsh", "/home/u/proj"), 102: ("bash", "bash\x00./batch.sh", "/home/u/proj"),
+                103: ("claude", "claude\x00-p\x00summarize this", "/home/u/proj")}
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xA", "~/proj", 100)], children, info,
+            [hook("done", 103, [103, 102, 101, 100], "/home/u/proj")], now,
+        )
+        self.assertEqual(agents, [])
+
+        # 2. Single-process terminal: the spinner window is the busy agent, not the shell in its folder
+        children = {500: [501, 502], 501: [600]}
+        info = {501: ("zsh", "zsh", "/home/u/shopfront"), 600: ("claude", "claude", "/home/u/shopfront"),
+                502: ("zsh", "zsh", "/home/u/shopfront")}
+        wins = [win("0xCLAUDE", "⠂ Fix checkout bug", 500), win("0xSHELL", "u@host:~/shopfront", 500)]
+        for hooks in ([], [hook("working", 600, [600, 501, 500], "/home/u/shopfront")]):
+            agents, _ = ar.collect_terminal_agents(wins, children, info, hooks, now)
+            self.assertEqual([(a["address"], a["status"]) for a in agents], [("0xCLAUDE", "working")])
+
+        # 3. One window, claude in a background tab: the window title says nothing about it
+        shell_title = [win("0xW", "u@host:~/notes", 500)]
+        agents, _ = ar.collect_terminal_agents(
+            shell_title, children, info, [hook("waiting", 600, [600, 501, 500], "/home/u/shopfront")], now,
+        )
+        self.assertEqual([(a["id"], a["status"], a["ambiguousAddress"]) for a in agents], [("win:0xW", "waiting", True)])
+        agents, _ = ar.collect_terminal_agents(
+            shell_title, children, info, [], now, prev_map={"win:0xW": {"status": "working"}},
+        )
+        self.assertEqual([(a["status"], a["ambiguousAddress"]) for a in agents], [("working", True)])
+        agents, _ = ar.collect_terminal_agents([win("0xW", "✳ Fix checkout bug", 500)], children, info, [], now)
+        self.assertEqual([a["ambiguousAddress"] for a in agents], [False])
+
+        # 4. A blocked side chat shows on the thread it was opened from (also when that thread is a fork)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "t3.sqlite"
+            conn = make_t3_db(db)
+            conn.executescript(
+                """
+                ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN payload_json TEXT DEFAULT '{}';
+                CREATE TABLE orchestration_v2_projection_turn_items
+                  (turn_item_id TEXT, thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT);
+                """
+            )
+            fork = json.dumps({"lineage": {"parentThreadId": "orig", "relationshipToParent": "fork", "rootThreadId": "orig"}})
+            side = json.dumps({"lineage": {"parentThreadId": "forked", "relationshipToParent": "fork",
+                                           "rootThreadId": "orig", "sideChat": True}})
+            for tid, payload in (("orig", "{}"), ("forked", fork), ("side", side)):
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'p1',?,'claude',?,NULL,NULL,?)",
+                             (tid, tid, iso_ago(20), payload))
+            for tid, status, done_at in (("orig", "completed", iso_ago(300)), ("forked", "completed", iso_ago(300)),
+                                         ("side", "running", None)):
+                conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,1,?,?,?)",
+                             ("run-" + tid, tid, status, iso_ago(400), done_at))
+
+            def statuses() -> dict:
+                conn.commit()
+                with mock.patch.object(ar, "T3_DB", db):
+                    rows, ok = ar._collect_t3_agents({}, time.time(), {})
+                self.assertTrue(ok)
+                return {a["id"]: a["status"] for a in rows}
+
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests "
+                         "(runtime_request_id,thread_id,kind,status,created_at) VALUES ('q1','side','command','pending',?)",
+                         (iso_ago(20),))
+            got = statuses()
+            self.assertEqual((got["t3:forked"], got["t3:orig"]), ("waiting", "done"))
+            conn.execute("UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved' "
+                         "WHERE runtime_request_id = 'q1'")
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES "
+                         "('ti1','side','run-side','secret_request','waiting',?)", (iso_ago(20),))
+            got = statuses()
+            self.assertEqual((got["t3:forked"], got["t3:orig"]), ("waiting", "done"))
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
