@@ -2253,6 +2253,60 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 loaded = {h["session_id"]: h["status"] for h in ar.load_hooks(time.time())}
                 self.assertEqual(loaded["esc"], "idle")
 
+    def test_round16_background_wait_needs_completed_run_and_interrupted_session_is_not_swapped(self) -> None:
+        now = time.time()
+
+        # 1. As in T3, pending background work holds only a completed run, not a stopped or missing one
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bg.sqlite"
+            conn = make_t3_db(db)
+            watch = json.dumps({"pullRequests": [{"host": "github.com", "repository": "a/b", "number": 9,
+                                                  "watch": {"until": "merged", "checksPending": True}}]})
+            for tid, run_status in (("done", "completed"), ("stopped", "interrupted"),
+                                    ("cancelled", "cancelled"), ("norun", "")):
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'p1',?,'claude',?,NULL,NULL,?)",
+                             (tid, tid, iso_ago(20), watch))
+                if run_status:
+                    conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,1,?,?,?)",
+                                 (f"r-{tid}", tid, run_status, iso_ago(60), iso_ago(20)))
+            conn.commit()
+            conn.close()
+            with mock.patch.object(ar, "T3_DB", db):
+                rows, ok = ar._collect_t3_agents({}, time.time(), {})
+        self.assertTrue(ok)
+        self.assertEqual({a["id"]: a["status"] for a in rows},
+                         {"t3:done": "working", "t3:stopped": "idle", "t3:cancelled": "idle", "t3:norun": "idle"})
+
+        # 2. An approved tool beside a session interrupted with Esc is not a crossed title guess
+        def win(addr: str, title: str) -> dict:
+            return {"class": "kitty", "address": addr, "workspace": {"id": 1}, "title": title, "pid": 100}
+
+        def stamp(at: float) -> str:
+            return datetime.fromtimestamp(at, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        children = {100: [101, 103], 101: [102], 103: [104]}
+        info = {101: ("zsh", "zsh", "/home/u/alpha"), 102: ("claude", "claude", "/home/u/alpha"),
+                103: ("zsh", "zsh", "/home/u/beta"), 104: ("claude", "claude", "/home/u/beta")}
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td)
+            transcript = hdir / "beta.jsonl"
+            transcript.write_text(json.dumps({"type": "user", "timestamp": stamp(now - 20), "message": {"content": [
+                {"type": "text", "text": "[Request interrupted by user]"}]}}) + "\n")
+
+            def record(sid: str, status: str, apid: int, shell: int, cwd: str, age: float, path: str) -> None:
+                (hdir / f"{sid}.json").write_text(json.dumps({
+                    "session_id": sid, "kind": "claude", "status": status, "ts": now - age, "message": "",
+                    "cwd": cwd, "agent_pid": apid, "ancestors": [shell, 100], "transcript_path": path}))
+
+            record("alpha", "waiting", 102, 101, "/home/u/alpha", 8, str(hdir / "none.jsonl"))
+            record("beta", "working", 104, 103, "/home/u/beta", 30, str(transcript))
+            with mock.patch.object(ar, "HOOKS_DIR", hdir):
+                hooks = ar.load_hooks(now)
+        agents, _ = ar.collect_terminal_agents(
+            [win("0xA", "⠂ alpha"), win("0xB", "✳ beta")], children, info, hooks, now)
+        self.assertEqual({a["address"]: (a["status"], a["project"]) for a in agents},
+                         {"0xA": ("working", "alpha"), "0xB": ("idle", "beta")})
+
 
 if __name__ == "__main__":
     unittest.main()

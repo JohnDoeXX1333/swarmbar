@@ -318,8 +318,8 @@ def get_descendants(
 REJECTION_PREFIXES = ("[Request interrupted by user", "The user doesn't want to proceed")
 
 
-def _prompt_answer(transcript: str, since: float) -> str:
-    """Esc and "No" fire no hook, so read the answer to a permission prompt from the transcript.
+def _interrupt_answer(transcript: str, since: float) -> str:
+    """Esc and "No" fire no hook, so read an interrupted turn or a rejected prompt from the transcript.
 
     Returns "idle" (turn interrupted), "working" (rejected with instructions, or Claude went on) or "".
     """
@@ -363,10 +363,12 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             if agent_pid > 1 and live_pids is not None and agent_pid not in live_pids:
                 p.unlink(missing_ok=True)
                 continue
-            # Subagent prompts report their answer through PostToolUse / PostToolBatch instead
-            if d.get("status") == "waiting" and not d.get("waiting_agent_id") and d.get("transcript_path"):
-                answer = _prompt_answer(str(d["transcript_path"]), ts)
-                if answer:
+            # Subagent prompts report their answer through PostToolUse / PostToolBatch instead. An interrupted
+            # turn must not stay "working", or it looks like the live half of a crossed window guess.
+            status = d.get("status")
+            if status in ("waiting", "working") and not d.get("waiting_agent_id") and d.get("transcript_path"):
+                answer = _interrupt_answer(str(d["transcript_path"]), ts)
+                if answer and answer != status:
                     d.update(status=answer, message="")
             out.append(d)
         except Exception:
@@ -2011,7 +2013,7 @@ def _collect_t3_agents(
             sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = completed_ts or updated_ts
-        elif pending_bg > 0:
+        elif pending_bg > 0 and run_status == "completed":
             # Turn ended while reactively awaiting background commands, timers, or native tasks.
             status = "working"
             bg_lbl = f"waiting on {pending_bg} background task{'s' if pending_bg != 1 else ''}"
