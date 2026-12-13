@@ -279,11 +279,12 @@ def get_descendants(
     stop_pids: set[int] | None = None,
 ) -> list[tuple[int, str, str, str]]:
     out: list[tuple[int, str, str, str]] = []
-    stack = [(root_pid, 0)]
+    # BFS so shallowest (outermost) agent process always precedes nested child invocations (e.g. claude -p)
+    queue = [(root_pid, 0)]
     seen = {root_pid}
     barriers = stop_pids or set()
-    while stack:
-        p, d = stack.pop()
+    while queue:
+        p, d = queue.pop(0)
         if d >= max_depth:
             continue
         for c in children.get(p, ()):
@@ -296,7 +297,7 @@ def get_descendants(
             if c in info:
                 comm, cmd, cwd = info[c]
                 out.append((c, comm, cmd, cwd))
-            stack.append((c, d + 1))
+            queue.append((c, d + 1))
     return out
 
 
@@ -345,8 +346,11 @@ def match_hook(
     cwd: str,
     win_pid: int = 0,
     terminal_pids: set[int] | None = None,
+    outer_agent_pid: int = 0,
 ) -> dict[str, Any] | None:
-    # 1. Exact agent_pid match first (prevents nested terminals or child claude -p from hijacking outer windows)
+    # 1. Exact agent_pid match first, preferring the outermost agent process in this window
+    #    (prevents nested child invocations like `claude -p` from overriding the outer session).
+    pid_matches: list[dict[str, Any]] = []
     for h in hooks:
         if h.get("kind") and h["kind"] != kind:
             continue
@@ -354,7 +358,25 @@ def match_hook(
             continue
         apid = int(h.get("agent_pid") or 0)
         if apid and apid in pids:
-            return h
+            # Skip hooks from a child agent spawned inside the detected outermost agent process
+            if outer_agent_pid and apid != outer_agent_pid:
+                anc_set = {int(x) for x in h.get("ancestors", []) if x}
+                if outer_agent_pid in anc_set:
+                    continue
+            pid_matches.append(h)
+    if pid_matches:
+        if outer_agent_pid:
+            for h in pid_matches:
+                if int(h.get("agent_pid") or 0) == outer_agent_pid:
+                    return h
+        matched_apids = {int(h.get("agent_pid") or 0) for h in pid_matches if h.get("agent_pid")}
+        shallow = []
+        for h in pid_matches:
+            apid = int(h.get("agent_pid") or 0)
+            anc_set = {int(x) for x in h.get("ancestors", []) if x} - {apid}
+            if not (anc_set & matched_apids):
+                shallow.append(h)
+        return shallow[0] if shallow else pid_matches[0]
     # 2. Ancestor / ppid fallback only for hooks without an agent_pid (respecting nearest terminal-PID owner)
     for h in hooks:
         if h.get("kind") and h["kind"] != kind:
@@ -556,6 +578,7 @@ def collect_terminal_agents(
                 "win_pid": win_pid,
                 "shared_pid": shared_pid,
                 "kind": kind,
+                "agent_pid": agent_pid,
                 "cwd": cwd,
                 "pid_set": pid_set,
                 "hook": None,
@@ -570,7 +593,13 @@ def collect_terminal_agents(
     for row in pending_rows:
         if not row["shared_pid"]:
             row["hook"] = match_hook(
-                hooks, row["kind"], row["pid_set"], row["cwd"], win_pid=row["win_pid"], terminal_pids=terminal_pids
+                hooks,
+                row["kind"],
+                row["pid_set"],
+                row["cwd"],
+                win_pid=row["win_pid"],
+                terminal_pids=terminal_pids,
+                outer_agent_pid=int(row.get("agent_pid") or 0),
             )
         else:
             shared_groups.setdefault((row["win_pid"], row["kind"]), []).append(row)
@@ -906,8 +935,30 @@ def _collect_t3_agents(
             """
         )
 
+        # Exclude rolled_back runs, held queued runs (queueHeld=true), and never-started cancelled runs.
+        # Started cancelled runs stay visible so they map to idle rather than resurrecting an older completed/failed run.
+        run_filter_sql = (
+            "r.status != 'rolled_back'"
+            " AND NOT (r.status = 'queued' AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 1)"
+            " AND NOT (r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL)"
+            if has_run_payload
+            else "r.status != 'rolled_back'"
+        )
+        r2_filter_sql = run_filter_sql.replace("r.", "r2.")
+
+        link_msg_expiry_sql = (
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM orchestration_v2_projection_messages m3"
+            "   WHERE m3.thread_id = ti.thread_id"
+            "     AND json_extract(m3.payload_json, '$.createdBy') = 'user'"
+            "     AND COALESCE(json_extract(m3.payload_json, '$.createdAt'), '') > COALESCE(ti.updated_at, '')"
+            " )"
+            if has_messages_tbl
+            else ""
+        )
+
         pending_turn_items_cte = (
-            """
+            f"""
             pending_turn_items AS (
               SELECT CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                           THEN COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id)
@@ -917,12 +968,26 @@ def _collect_t3_agents(
                      SUM(CASE WHEN json_extract(tt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                                AND COALESCE(json_extract(tt.payload_json, '$.lineage.rootThreadId'), ti.thread_id) != ti.thread_id
                               THEN 1 ELSE 0 END) AS child_item_cnt,
-                     MIN(ti.updated_at) AS item_since
+                     MIN(ti.updated_at) AS item_since,
+                     GROUP_CONCAT(ti.turn_item_id) AS item_ids
               FROM orchestration_v2_projection_turn_items ti
               LEFT JOIN orchestration_v2_projection_threads tt ON tt.thread_id = ti.thread_id
               WHERE ti.status = 'waiting'
                 AND (
-                  ti.type = 'link_request'
+                  (
+                    ti.type = 'link_request'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runs r3
+                      WHERE r3.thread_id = ti.thread_id
+                        AND r3.status NOT IN ('rolled_back', 'cancelled')
+                        AND (ti.run_id IS NULL OR r3.run_id != ti.run_id)
+                        AND (
+                          (ti.run_id IS NOT NULL AND r3.ordinal > COALESCE((SELECT r0.ordinal FROM orchestration_v2_projection_runs r0 WHERE r0.run_id = ti.run_id), 0))
+                          OR (ti.updated_at IS NOT NULL AND r3.requested_at > ti.updated_at)
+                        )
+                    )
+                    {link_msg_expiry_sql}
+                  )
                   OR (ti.type = 'secret_request' AND ti.thread_id IN (SELECT thread_id FROM active_run_threads))
                 )
                 AND (tt.thread_id IS NULL OR (tt.deleted_at IS NULL AND tt.archived_at IS NULL))
@@ -934,13 +999,13 @@ def _collect_t3_agents(
             if has_turn_items_tbl
             else """
             pending_turn_items AS (
-              SELECT NULL AS thread_id, 0 AS secret_cnt, 0 AS link_cnt, 0 AS child_item_cnt, NULL AS item_since WHERE 0
+              SELECT NULL AS thread_id, 0 AS secret_cnt, 0 AS link_cnt, 0 AS child_item_cnt, NULL AS item_since, NULL AS item_ids WHERE 0
             ),
             """
         )
 
         run_bg_wake_sql = (
-            """
+            f"""
               (SELECT CASE
                  WHEN r.payload_json IS NOT NULL
                   AND EXISTS (
@@ -957,7 +1022,7 @@ def _collect_t3_agents(
                   )
                  THEN 1 ELSE 0 END
                FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               WHERE r.thread_id = t.thread_id AND {run_filter_sql}
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS latest_run_bg_wake,
             """
             if (has_messages_tbl and has_run_payload)
@@ -970,8 +1035,9 @@ def _collect_t3_agents(
               SELECT DISTINCT r.thread_id
               FROM orchestration_v2_projection_runs r
               WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND {run_filter_sql}
                 AND (SELECT r2.status FROM orchestration_v2_projection_runs r2
-                     WHERE r2.thread_id = r.thread_id AND r2.status NOT IN ('rolled_back', 'cancelled')
+                     WHERE r2.thread_id = r.thread_id AND {r2_filter_sql}
                      ORDER BY r2.ordinal DESC, r2.run_id DESC LIMIT 1)
                     IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             ),
@@ -1006,7 +1072,8 @@ def _collect_t3_agents(
                               THEN 1 ELSE 0 END) AS child_cnt,
                      {req_kind_cmd_sql} AS cmd_cnt,
                      {req_kind_inp_sql} AS input_cnt,
-                     {req_since_sql} AS pending_since
+                     {req_since_sql} AS pending_since,
+                     GROUP_CONCAT(req.runtime_request_id) AS req_ids
               FROM orchestration_v2_projection_runtime_requests req
               LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = req.thread_id
               WHERE req.status = 'pending'
@@ -1059,13 +1126,13 @@ def _collect_t3_agents(
               t.default_provider,
               t.updated_at,
               (SELECT r.status FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               WHERE r.thread_id = t.thread_id AND {run_filter_sql}
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_status,
               (SELECT r.requested_at FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               WHERE r.thread_id = t.thread_id AND {run_filter_sql}
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_created,
               (SELECT r.completed_at FROM orchestration_v2_projection_runs r
-               WHERE r.thread_id = t.thread_id AND r.status NOT IN ('rolled_back', 'cancelled')
+               WHERE r.thread_id = t.thread_id AND {run_filter_sql}
                ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) AS run_completed,
               {run_bg_wake_sql}
               COALESCE(prc.cnt, 0) AS pending_reqs,
@@ -1073,10 +1140,12 @@ def _collect_t3_agents(
               COALESCE(prc.cmd_cnt, 0) AS pending_cmd_reqs,
               COALESCE(prc.input_cnt, 0) AS pending_input_reqs,
               prc.pending_since AS pending_since,
+              prc.req_ids AS pending_req_ids,
               COALESCE(pti.secret_cnt, 0) AS pending_secret_items,
               COALESCE(pti.link_cnt, 0) AS pending_link_items,
               COALESCE(pti.child_item_cnt, 0) AS pending_child_items,
               pti.item_since AS pending_item_since,
+              pti.item_ids AS pending_item_ids,
               COALESCE(acc.cnt, 0) AS active_children,
               COALESCE(ws.waking_cnt, 0) AS waking_children,
               ws.latest_sub_completed AS latest_sub_completed,
@@ -1185,6 +1254,18 @@ def _collect_t3_agents(
         pending_turn_items_total = pending_secret_items + pending_link_items
         if pending_reqs > 0 or pending_turn_items_total > 0 or user_action_bg > 0:
             status = "waiting"
+            wait_ids: list[str] = []
+            for rid in str(r["pending_req_ids"] or "").split(","):
+                if rid.strip():
+                    wait_ids.append(f"req:{rid.strip()}")
+            for tid_item in str(r["pending_item_ids"] or "").split(","):
+                if tid_item.strip():
+                    wait_ids.append(f"ti:{tid_item.strip()}")
+            for uid in user_action_ids.split(","):
+                if uid.strip():
+                    wait_ids.append(f"bg:{uid.strip()}")
+            wait_ids = sorted(set(wait_ids))
+            episode_key = f"wait:{','.join(wait_ids)}" if wait_ids else ""
             if pending_reqs > 0:
                 from_child = pending_child_reqs >= pending_reqs
                 if pending_input_reqs > 0 and pending_cmd_reqs == 0:
@@ -1194,7 +1275,8 @@ def _collect_t3_agents(
                 else:
                     detail = f"{pending_reqs} pending approval"
                 ref_ts = pending_since_ts or updated_ts
-                event_ts = ref_ts
+                # Set-based episode_key drives exact add/shrink transitions when IDs exist
+                event_ts = 0.0 if episode_key else ref_ts
             elif pending_turn_items_total > 0:
                 from_child_it = pending_child_items >= pending_turn_items_total
                 if pending_secret_items > 0:
@@ -1202,15 +1284,12 @@ def _collect_t3_agents(
                 else:
                     detail = "Subagent needs link confirmation" if from_child_it else "Needs link confirmation"
                 ref_ts = pending_item_since_ts or updated_ts
-                event_ts = ref_ts
+                event_ts = 0.0 if episode_key else ref_ts
             else:
                 from_child_bg = child_user_action_bg >= user_action_bg
                 detail = "Subagent needs your action" if from_child_bg else "Needs your action"
-                # Use the task's own timestamp when available; never fall back to volatile thread updated_at as eventTs
                 ref_ts = user_action_since_ts or updated_ts
-                event_ts = user_action_since_ts
-                sorted_ua_ids = sorted({x.strip() for x in user_action_ids.split(",") if x.strip()})
-                episode_key = f"bg_ua:{','.join(sorted_ua_ids)}" if sorted_ua_ids else ""
+                event_ts = 0.0 if episode_key else user_action_since_ts
         elif run_status in ("running", "starting", "preparing", "queued", "waiting"):
             status = "working"
             if active_children > 0:
@@ -1518,11 +1597,14 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
             episode_key = str(a.get("episodeKey", "") or "")
             episode_key_changed = False
             if episode_key and prev_episode_key and episode_key != prev_episode_key:
-                if episode_key.startswith("bg_ua:") and prev_episode_key.startswith("bg_ua:"):
-                    new_ua = {x for x in episode_key[6:].split(",") if x}
-                    old_ua = {x for x in prev_episode_key[6:].split(",") if x}
-                    # Resolving one of several tasks shrinks the set; only a newly added task ID is a new episode
-                    episode_key_changed = bool(new_ua - old_ua)
+                set_prefixes = ("wait:", "bg_ua:")
+                ep_pfx = next((p for p in set_prefixes if episode_key.startswith(p)), "")
+                prev_pfx = next((p for p in set_prefixes if prev_episode_key.startswith(p)), "")
+                if ep_pfx and ep_pfx == prev_pfx:
+                    new_ids = {x for x in episode_key[len(ep_pfx):].split(",") if x}
+                    old_ids = {x for x in prev_episode_key[len(prev_pfx):].split(",") if x}
+                    # Resolving one of several waiting requests/tasks shrinks the set; only a newly added ID is a new episode
+                    episode_key_changed = bool(new_ids - old_ids)
                 else:
                     episode_key_changed = True
 
@@ -1549,6 +1631,13 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 and not same_status_new_episode
                 and float(a.get("updatedAt", 0) or 0) <= prev_status_since + 1.0
             )
+            resurfaced_acked = (
+                bool(prev_st)
+                and st != prev_st
+                and st in ("done", "error")
+                and event_ts > 0
+                and acked_at >= event_ts
+            )
             if st != prev_st or not status_since or same_status_new_episode:
                 if same_status_new_episode:
                     status_since = max(event_ts, now)
@@ -1557,7 +1646,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     if acked_map.get(aid, 0.0) < status_since and aid in acked_map:
                         del acked_map[aid]
                         acked_dirty = True
-                elif stale_repromote:
+                elif stale_repromote or resurfaced_acked:
                     status_since = event_ts if event_ts > 0 else (prev_status_since or now)
                 elif not prev_st and a.get("updatedAt"):
                     status_since = float(a["updatedAt"])
@@ -1565,7 +1654,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     status_since = now
                 last_nudged = 0.0
                 renudge_count = 0
-                if stale_repromote:
+                if stale_repromote or resurfaced_acked:
                     live_alert = False
                 else:
                     live_alert = bool(prev_st and st in ("waiting", "done", "error")) or (st == "waiting")
@@ -1927,10 +2016,12 @@ def cmd_hook(event: str) -> None:
 
     status = "working"
     message = ""
+    waiting_tool = ""
+    hook_tool = str(payload.get("tool_name") or "").strip()
+    is_subagent_hook = bool(str(payload.get("agent_id") or payload.get("agentId") or "").strip())
     if ev in ("userpromptsubmit", "pretooluse", "posttooluse", "working", "start"):
         status = "working"
-        tool = payload.get("tool_name") or ""
-        message = f"Running {tool}" if tool else "Working"
+        message = f"Running {hook_tool}" if hook_tool else "Working"
     elif ev in ("notification", "waiting", "permission"):
         ntype = (payload.get("notification_type") or "").lower()
         msg = (payload.get("message") or "").strip()
@@ -1941,6 +2032,11 @@ def cmd_hook(event: str) -> None:
         else:
             status = "waiting"
             message = msg or ("Permission needed" if "perm" in ntype else "Needs your input")
+            waiting_tool = hook_tool
+            if not waiting_tool and msg:
+                tm = re.search(r"\bto use ([A-Za-z0-9_.-]+)", msg)
+                if tm:
+                    waiting_tool = tm.group(1)
     elif ev in ("stop", "done", "finished"):
         status = "done"
         message = ""
@@ -1971,6 +2067,7 @@ def cmd_hook(event: str) -> None:
         "kind": payload.get("kind", "claude"),
         "status": status,
         "message": message[:120],
+        "waiting_tool": waiting_tool[:64],
         "cwd": cwd,
         "pid": os.getppid(),
         "agent_pid": agent_pid,
@@ -1983,6 +2080,13 @@ def cmd_hook(event: str) -> None:
             prev = json.loads(target.read_text(encoding="utf-8"))
             if float(prev.get("ts", 0)) > now_ts:
                 return
+            # Do not let a subagent or unrelated concurrent PostToolUse erase an active permission prompt
+            if ev == "posttooluse" and prev.get("status") == "waiting":
+                if is_subagent_hook:
+                    return
+                prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
+                if prev_wtool and hook_tool.lower() != prev_wtool:
+                    return
     except Exception:
         pass
     _atomic_write_json(target, rec)

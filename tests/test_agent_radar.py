@@ -1062,6 +1062,145 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertIn("t3:th-multi-ua", {n["agentId"] for n in s3["nudges"]})
                 self.assertFalse({a["id"]: a for a in s3["agents"]}["t3:th-multi-ua"]["acked"])
 
+    def test_round5_held_queue_cancelled_rerun_stale_link_multi_req_nested_claude_and_posttooluse(self) -> None:
+        now = time.time()
+        # 1. Nested claude -p child (110) inside outer claude (102) MUST NOT override outer waiting/working hook
+        clients_sub = [
+            {"class": "kitty", "address": "0xK1", "workspace": {"id": 2}, "title": "✳ Repo", "pid": 100},
+        ]
+        children_sub = {100: [101], 101: [102], 102: [110]}
+        info_sub = {
+            100: ("kitty", "kitty", "/tmp"),
+            101: ("zsh", "zsh", "/tmp"),
+            102: ("claude", "/usr/bin/claude", "/home/dev/repo"),
+            110: ("claude", "/usr/bin/claude -p helper", "/home/dev/repo"),
+        }
+        hooks_sub = [
+            {"kind": "claude", "status": "done", "ts": now - 2, "message": "", "cwd": "/home/dev/repo", "agent_pid": 110, "ancestors": [110, 102, 101, 100]},
+            {"kind": "claude", "status": "waiting", "ts": now - 20, "message": "Approve Bash", "cwd": "/home/dev/repo", "agent_pid": 102, "ancestors": [102, 101, 100]},
+        ]
+        agents_sub, _ = ar.collect_terminal_agents(clients_sub, children_sub, info_sub, hooks_sub, now)
+        self.assertEqual(agents_sub[0]["status"], "waiting")
+        self.assertEqual(agents_sub[0]["detail"], "Approve Bash")
+
+        # 2. PostToolUse for unrelated tool (Read) or subagent (agent_id) MUST NOT erase waiting(Bash);
+        #    PostToolUse for matching main-agent Bash DOES clear waiting -> working
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "hooks"
+            with (
+                mock.patch.object(ar, "HOOKS_DIR", hdir),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                def fire_hook(ev: str, payload: dict) -> dict:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(payload)
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    return json.loads((hdir / f"{payload['session_id']}.json").read_text())
+
+                r1 = fire_hook("notification", {"session_id": "s1", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+                self.assertEqual(r1["status"], "waiting")
+                self.assertEqual(r1["waiting_tool"], "Bash")
+                # Concurrent Read PostToolUse must keep waiting
+                r2 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Read"})
+                self.assertEqual(r2["status"], "waiting")
+                # Subagent Bash PostToolUse must keep waiting
+                r3 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Bash", "agent_id": "sub-1"})
+                self.assertEqual(r3["status"], "waiting")
+                # Main-agent Bash PostToolUse clears waiting -> working
+                r4 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Bash"})
+                self.assertEqual(r4["status"], "working")
+
+            # 3. Held queued run, cancelled started rerun, expired link_request, and set-based multi-request waiting
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT")
+            conn.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                  turn_item_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  run_id TEXT,
+                  type TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  updated_at TEXT
+                );
+                """
+            )
+            # 3a. Failed run followed by held queued run (queueHeld=true) -> MUST be error, not working
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-held', 'p1', 'Held Queue', 'antigravity', ?, NULL, NULL, '{}')", (iso_ago(15),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-h1', 'th-held', 1, 'failed', ?, ?, ?)", (iso_ago(40), iso_ago(20), json.dumps({"startedAt": iso_ago(39)})))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-h2', 'th-held', 2, 'queued', ?, NULL, ?)", (iso_ago(15), json.dumps({"queueHeld": True})))
+
+            # 3b. Completed run -> acked -> started rerun cancelled -> MUST be idle, NEVER re-fire Done
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-can', 'p1', 'Cancel Rerun', 'antigravity', ?, NULL, NULL, '{}')", (iso_ago(10),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-c1', 'th-can', 1, 'completed', ?, ?, ?)", (iso_ago(600), iso_ago(500), json.dumps({"startedAt": iso_ago(599)})))
+
+            # 3c. Old link_request from run 1 superseded by completed run 2 -> MUST NOT be waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-oldlnk', 'p1', 'Old Link', 'antigravity', ?, NULL, NULL, '{}')", (iso_ago(30),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-l1', 'th-oldlnk', 1, 'completed', ?, ?, ?)", (iso_ago(200), iso_ago(150), json.dumps({"startedAt": iso_ago(199)})))
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-oldlnk', 'th-oldlnk', 'r-l1', 'link_request', 'waiting', ?)", (iso_ago(160),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-l2', 'th-oldlnk', 2, 'completed', ?, ?, ?)", (iso_ago(60), iso_ago(30), json.dumps({"startedAt": iso_ago(59)})))
+
+            # 3d. Multi-request waiting set: q1 pending -> ack -> q2 arrives (MUST nudge!) -> q1 resolved (MUST NOT re-nudge!)
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-mreq', 'p1', 'Multi Req', 'antigravity', ?, NULL, NULL, '{}')", (iso_ago(20),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-mr1', 'th-mreq', 1, 'running', ?, NULL, ?)", (iso_ago(40), json.dumps({"startedAt": iso_ago(39)})))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('q1', 'th-mreq', 'command', 'pending', ?)", (iso_ago(20),))
+            conn.commit()
+            conn.close()
+
+            with (
+                mock.patch.object(ar, "T3_DB", db),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                s1 = ar.build_snapshot(emit_nudges=True)
+                by1 = {a["id"]: a for a in s1["agents"]}
+                self.assertEqual(by1["t3:th-held"]["status"], "error")
+                self.assertEqual(by1["t3:th-oldlnk"]["status"], "done")
+                self.assertEqual(by1["t3:th-can"]["status"], "done")
+                self.assertEqual(by1["t3:th-mreq"]["status"], "waiting")
+
+                # Ack th-can and th-mreq
+                ar.cmd_ack("t3:th-can")
+                ar.cmd_ack("t3:th-mreq")
+
+                # Start rerun on th-can AND add q2 on th-mreq
+                c2 = sqlite3.connect(db)
+                c2.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r-c2', 'th-can', 2, 'running', ?, NULL, ?)", (iso_ago(5), json.dumps({"startedAt": iso_ago(4)})))
+                c2.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('q2', 'th-mreq', 'command', 'pending', ?)", (iso_ago(2),))
+                c2.commit()
+                c2.close()
+                s2 = ar.build_snapshot(emit_nudges=True)
+                by2 = {a["id"]: a for a in s2["agents"]}
+                self.assertEqual(by2["t3:th-can"]["status"], "working")
+                self.assertIn("t3:th-mreq", {n["agentId"] for n in s2["nudges"]})
+                self.assertFalse(by2["t3:th-mreq"]["acked"])
+
+                # Now ack q2, cancel started rerun r-c2 on th-can, and resolve q1 leaving q2
+                ar.cmd_ack("t3:th-mreq")
+                c3 = sqlite3.connect(db)
+                c3.execute("UPDATE orchestration_v2_projection_runs SET status='cancelled', completed_at=? WHERE run_id='r-c2'", (iso_ago(1),))
+                c3.execute("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id='q1'")
+                c3.commit()
+                c3.close()
+                s3 = ar.build_snapshot(emit_nudges=True)
+                by3 = {a["id"]: a for a in s3["agents"]}
+                self.assertEqual(by3["t3:th-can"]["status"], "idle")
+                self.assertNotIn("t3:th-can", {n["agentId"] for n in s3["nudges"]})
+                self.assertNotIn("t3:th-mreq", {n["agentId"] for n in s3["nudges"]})
+                self.assertTrue(by3["t3:th-mreq"]["acked"])
+
 
 if __name__ == "__main__":
     unittest.main()

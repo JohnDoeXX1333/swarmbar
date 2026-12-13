@@ -316,6 +316,17 @@ Scope {
         return ""
     }
 
+    function matchesTrackedT3Title(osSummary, osBody) {
+        const titles = (typeof Swarm !== "undefined" && Swarm && Swarm.trackedT3Titles) ? Swarm.trackedT3Titles : []
+        const b = normalizeMatchText(osBody)
+        for (let i = 0; i < titles.length; i++) {
+            const normT = normalizeMatchText(titles[i])
+            if (normT.length >= 2 && b === normT) return true
+            if (osMatchesAgentSummary(osSummary, osBody, titles[i])) return true
+        }
+        return false
+    }
+
     // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
     // Rules:
     // - Non-agent, non-terminal apps (Firefox, Slack, pacman, Thunderbird, Spotify) ALWAYS pass through.
@@ -346,8 +357,8 @@ Scope {
             if (directKind === "t3") {
                 if (matchesActiveOrRecentAgentToast(summary, body)) return true
                 if (!tracked["t3"]) return false
-                // Suppress ONLY the exact lifecycle notification titles Swarmbar mirrors (never review guides,
-                // usage-limit alerts, or guest requests whose thread titles happen to contain keywords).
+                // Suppress ONLY exact lifecycle titles mirrored by Swarmbar AND matching a locally tracked
+                // T3 thread title (so linked remote environments, review guides, usage limits, and guest requests pass).
                 const t3Mirrored = (
                     s === "thread completed"
                     || s === "turn complete"
@@ -356,7 +367,7 @@ Scope {
                     || s === "input needed"
                     || s === "thread failed"
                 )
-                return t3Mirrored
+                return t3Mirrored && matchesTrackedT3Title(summary, body)
             }
             // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
             // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.

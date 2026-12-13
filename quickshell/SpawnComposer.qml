@@ -134,9 +134,12 @@ ColumnLayout {
     }
 
     function resetSessionFlags() {
-        userPickedProject = false
-        userPickedModel = false
-        userPickedEffort = false
+        const hasDraft = (promptInput.text || "").trim().length > 0
+        if (!hasDraft) {
+            userPickedProject = false
+            userPickedModel = false
+            userPickedEffort = false
+        }
         pickerKind = ""
         pickerFilter = ""
         pickerIndex = 0
