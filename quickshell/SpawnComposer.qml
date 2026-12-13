@@ -80,15 +80,20 @@ ColumnLayout {
     }
 
     function applyMeta(newMeta) {
-        meta = newMeta || meta
-        const defs = (meta && meta.defaults) ? meta.defaults : {}
-        if (!userPickedProject || !projectExists(selectedProjectId)) {
-            selectedProjectId = defs.projectId || (projectsList.length > 0 ? projectsList[0].id : "")
+        if (!newMeta) return
+        // Do not wipe valid cached lists on a transient DB read failure
+        if (!newMeta.available && projectsList.length > 0 && (!newMeta.projects || newMeta.projects.length === 0)) {
+            return
         }
-        if (!userPickedModel || !modelExists(selectedModelKey)) {
-            selectedModelKey = defs.modelKey || (modelsList.length > 0 ? modelsList[0].key : "")
+        meta = newMeta
+        const defs = (meta && meta.defaults) ? meta.defaults : {}
+        if (projectsList.length > 0 && (!userPickedProject || !projectExists(selectedProjectId))) {
+            selectedProjectId = defs.projectId || projectsList[0].id
+        }
+        if (modelsList.length > 0 && (!userPickedModel || !modelExists(selectedModelKey))) {
+            selectedModelKey = defs.modelKey || modelsList[0].key
             syncEffortDefault(false)
-        } else if (!userPickedEffort) {
+        } else if (modelsList.length > 0 && !userPickedEffort) {
             syncEffortDefault(false)
         }
     }
@@ -326,6 +331,12 @@ ColumnLayout {
                     color: Swarm.text
                     selectionColor: Swarm.raisedHi
                     selectedTextColor: Swarm.text
+                    onActiveFocusChanged: {
+                        if (activeFocus && composer.pickerKind !== "") {
+                            composer.pickerKind = ""
+                            composer.pickerFilter = ""
+                        }
+                    }
                     onCursorRectangleChanged: {
                         if (cursorRectangle.y < promptFlick.contentY) {
                             promptFlick.contentY = cursorRectangle.y

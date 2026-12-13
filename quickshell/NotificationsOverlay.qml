@@ -281,26 +281,48 @@ Scope {
     }
 
     // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
-    // Uses strict app-name and agent-prefix checks so unrelated notifications (e.g. "Download completed",
-    // "Build complete", "docker-compose") are never accidentally suppressed.
+    // Rules:
+    // - Non-agent apps (Firefox, pacman, Slack, Thunderbird, Spotify) always pass through.
+    // - Direct agent apps only suppress status/lifecycle alerts (not "Update available" / "Login expired").
+    // - Terminal OSC notifications suppress completions (Swarmbar detects spinner stop) and hooked
+    //   Claude prompts, but preserve unhooked OMP/Pi/Codex "Waiting for input" / approval alerts
+    //   unless Swarmbar already has a card for that exact agent.
     function isSwarmbarOwnedOsNotif(appName, summary, body) {
-        if (isDirectAgentOsApp(appName)) return true
-        if (!isTerminalOsApp(appName, summary)) return false
+        if (matchesActiveOrRecentAgentToast(summary, body)) return true
         const rawBody = (body || "").trim()
         const b = normalizeMatchText(rawBody)
-        // Explicit CLI agent OSC notification prefixes (e.g. "📦 OMP: ...: Complete", "pi: task finished", "Claude Code: ...")
-        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|claude\s+code|claude|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b)) {
+        const s = normalizeMatchText(summary)
+        const combined = (s + " " + b).trim()
+        const isSysNotice = /\b(update available|new version|login|sign in|signed out|session expired|auth|quota|billing|subscription)\b/.test(combined)
+
+        if (isDirectAgentOsApp(appName)) {
+            if (isSysNotice) return false
+            return /\b(complete|completed|done|finished|ready|waiting|input|approval|permission|turn|failed|error|thread)\b/.test(combined)
+        }
+        if (!isTerminalOsApp(appName, summary)) return false
+        if (isSysNotice) return false
+
+        const isNeedsInput = /\b(waiting|input|approval|permission|question|confirm|prompt)\b/.test(b)
+        const isCompletion = /\b(complete|completed|done|finished|ready|turn)\b/.test(b)
+
+        // Claude Code has native Swarmbar hooks for both completion and waiting
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*claude(?:\s+code)?\s*[:·-]/.test(b)
+            || (/\bclaude\s+code\b/.test(b) && (isCompletion || isNeedsInput))) {
             return true
         }
-        // Terminal OSC notifications mentioning a tracked agent finishing or waiting
-        if (/\b(?:omp|claude\s+code|codex|opencode|herdr)\b/.test(b) && /(complete|done|finished|waiting|input|approval|permission|turn|ready|failed|error)/.test(b)) {
+        // Unhooked CLI agents (OMP, Pi, Codex, OpenCode, Agy, Herdr): suppress completion duplicates
+        // (Swarmbar tracks spinner stop) but keep waiting/approval alerts so none are lost.
+        if (isNeedsInput) return false
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)?\s*(?:omp|codex|opencode|agy|herdr|pi)\s*[:·-]/.test(b) && isCompletion) {
             return true
         }
-        // Spinner/badge prefixed completion or waiting alert from a terminal agent
-        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)/.test(rawBody) && /(complete|done|finished|waiting|input|approval|error|failed)/.test(b)) {
+        if (/\b(?:omp|codex|opencode|herdr)\b/.test(b) && isCompletion) {
             return true
         }
-        return matchesActiveOrRecentAgentToast(summary, body)
+        if (/^(?:[\u03c0\u2733\u2726\u2800-\u28ff]|📦|🤖)/.test(rawBody) && isCompletion) {
+            return true
+        }
+        return false
     }
 
     function osMatchesAgentSummary(osSummary, osBody, agentSummary) {
@@ -406,7 +428,9 @@ Scope {
             replacedOs = retireMatchingOsDuplicates(entry.summary)
         }
         if (paused) {
-            if (entry.sticky && entry.agentId) queueEntry(entry)
+            if ((entry.sticky && entry.agentId) || entry.kind === "critical" || entry.kind === "error") {
+                queueEntry(entry)
+            }
             return
         }
         const changed = insertOrUpdateCard(entry)

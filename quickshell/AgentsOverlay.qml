@@ -105,7 +105,11 @@ Scope {
 
     function openSpawn(direct) {
         refreshSpawnMeta()
-        if (!spawnAvailable && spawnMeta && spawnMeta.reason && spawnMeta.reason.length > 0 && !spawnMeta.available) {
+        const hardMissing = !spawnAvailable
+            && spawnMeta
+            && !spawnMeta.available
+            && (spawnMeta.reason === "T3 Code CLI not found" || spawnMeta.reason === "T3 Code database not found")
+        if (hardMissing) {
             if (direct) {
                 agentsScope.agentNudge("Swarmbar", "T3 Code not found", spawnMeta.reason, "critical", 4500, "")
             }
@@ -564,9 +568,14 @@ Scope {
                 if (!raw) return
                 try {
                     const m = JSON.parse(raw)
-                    agentsScope.spawnMeta = m
-                    agentsScope.spawnAvailable = !!m.available
-                    if (spawnComposer) spawnComposer.applyMeta(m)
+                    const transientDbFail = !m.available
+                        && m.reason === "Could not read T3 Code database"
+                        && agentsScope.spawnAvailable
+                    if (!transientDbFail) {
+                        agentsScope.spawnMeta = m
+                        agentsScope.spawnAvailable = !!m.available
+                        if (spawnComposer) spawnComposer.applyMeta(m)
+                    }
                 } catch (e) {
                     console.warn("AgentsOverlay spawn-meta error:", e)
                 }
