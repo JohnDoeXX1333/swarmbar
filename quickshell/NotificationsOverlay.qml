@@ -327,6 +327,18 @@ Scope {
         return false
     }
 
+    function isT3MirroredSummary(summary) {
+        const s = normalizeMatchText(summary)
+        return (
+            s === "thread completed"
+            || s === "turn complete"
+            || s === "turn completed"
+            || s === "approval needed"
+            || s === "input needed"
+            || s === "thread failed"
+        )
+    }
+
     // True when an OS notification comes from a CLI/desktop agent that Swarmbar already tracks.
     // Rules:
     // - Non-agent, non-terminal apps (Firefox, Slack, pacman, Thunderbird, Spotify) ALWAYS pass through.
@@ -345,7 +357,7 @@ Scope {
         const b = normalizeMatchText(rawBody)
         const s = normalizeMatchText(summary)
         const combined = (s + " " + b).trim()
-        const isSysNotice = /\b(update available|new version|login required|login expired|please log in|sign in required|please sign in|signed out|session expired|authentication required|authentication failed|quota exceeded|rate limit|billing issue|subscription expired)\b/.test(combined)
+        const isSysNotice = /\b(update available|new version|login required|login expired|please log in|sign in required|please sign in|signed out|session expired|authentication required|authentication failed|quota exceeded|rate limit|usage limit|guest request|billing issue|subscription expired)\b/.test(combined)
         if (isSysNotice) return false
 
         const tracked = (typeof Swarm !== "undefined" && Swarm && Swarm.trackedKinds) ? Swarm.trackedKinds : ({})
@@ -355,19 +367,12 @@ Scope {
 
         if (directAgent) {
             if (directKind === "t3") {
+                // Only ever suppress exact lifecycle titles mirrored by Swarmbar (never usage limits,
+                // guest requests, or review guides whose body happens to be a tracked thread title).
+                if (!isT3MirroredSummary(summary)) return false
                 if (matchesActiveOrRecentAgentToast(summary, body)) return true
                 if (!tracked["t3"]) return false
-                // Suppress ONLY exact lifecycle titles mirrored by Swarmbar AND matching a locally tracked
-                // T3 thread title (so linked remote environments, review guides, usage limits, and guest requests pass).
-                const t3Mirrored = (
-                    s === "thread completed"
-                    || s === "turn complete"
-                    || s === "turn completed"
-                    || s === "approval needed"
-                    || s === "input needed"
-                    || s === "thread failed"
-                )
-                return t3Mirrored && matchesTrackedT3Title(summary, body)
+                return matchesTrackedT3Title(summary, body)
             }
             // Non-T3 desktop/CLI apps (Claude, Codex, OpenCode, OMP): terminal collector does not detect
             // errors and only Claude has optional hooks, so never drop alerts solely on kind presence.
@@ -475,6 +480,7 @@ Scope {
             const row = activeModel.get(i)
             if (row.agentId && row.agentId.length > 0) continue
             if (!isTerminalOrAgentOsApp(row.appName, row.summary, row.body)) continue
+            if (directAgentKind(row.appName) === "t3" && !isT3MirroredSummary(row.summary)) continue
             if (osMatchesAgentSummary(row.summary, row.body, agentSummary)) {
                 removeById(row.nid, true)
                 replaced = true
@@ -486,7 +492,9 @@ Scope {
             const toDismiss = []
             for (let j = 0; j < snapshot.length; j++) {
                 const q = snapshot[j]
+                const isNonMirroredT3 = directAgentKind(q.appName) === "t3" && !isT3MirroredSummary(q.summary)
                 const isDup = (!q.agentId || q.agentId.length === 0)
+                    && !isNonMirroredT3
                     && isTerminalOrAgentOsApp(q.appName, q.summary, q.body)
                     && osMatchesAgentSummary(q.summary, q.body, agentSummary)
                 if (isDup) {

@@ -464,27 +464,32 @@ def detect_agent_in_window(
 BRAILLE_SPINNER_START_RE = re.compile(r"^[\u2800-\u28ff]\s+")
 
 
-def _desc_has_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> bool:
+def _count_desc_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> int:
     if not kind:
-        return False
+        return 0
+    cnt = 0
     for _pid, comm, cmd, _cwd in descendants:
         c_low = comm.lower()
         cmd_low = cmd.lower()
         if kind == "claude" and (c_low == "claude" or "/bin/claude" in cmd_low):
-            return True
-        if kind == "omp" and (c_low == "omp" or cmd_low == "omp" or cmd_low.startswith("omp ") or "/bin/omp" in cmd_low):
-            return True
-        if kind == "codex" and (c_low == "codex" or "/bin/codex" in cmd_low):
-            return True
-        if kind == "opencode" and (c_low == "opencode" or "/bin/opencode" in cmd_low):
-            return True
-        if kind == "agy" and (c_low in ("agy", "agy2") or "--hostname agy" in cmd_low or "/bin/agy" in cmd_low):
-            return True
-        if kind == "pi" and (c_low == "pi" or cmd_low.startswith("pi ")):
-            return True
-        if kind == "gemini" and (c_low == "gemini" or "/bin/gemini" in cmd_low):
-            return True
-    return False
+            cnt += 1
+        elif kind == "omp" and (c_low == "omp" or cmd_low == "omp" or cmd_low.startswith("omp ") or "/bin/omp" in cmd_low):
+            cnt += 1
+        elif kind == "codex" and (c_low == "codex" or "/bin/codex" in cmd_low):
+            cnt += 1
+        elif kind == "opencode" and (c_low == "opencode" or "/bin/opencode" in cmd_low):
+            cnt += 1
+        elif kind == "agy" and (c_low in ("agy", "agy2") or "--hostname agy" in cmd_low or "/bin/agy" in cmd_low):
+            cnt += 1
+        elif kind == "pi" and (c_low == "pi" or cmd_low.startswith("pi ")):
+            cnt += 1
+        elif kind == "gemini" and (c_low == "gemini" or "/bin/gemini" in cmd_low):
+            cnt += 1
+    return cnt
+
+
+def _desc_has_kind(descendants: list[tuple[int, str, str, str]], kind: str) -> bool:
+    return _count_desc_kind(descendants, kind) > 0
 
 
 def _hook_pids(h: dict[str, Any]) -> set[int]:
@@ -522,8 +527,10 @@ def collect_terminal_agents(
             pid_window_counts[wpid] = pid_window_counts.get(wpid, 0) + 1
     terminal_pids = set(pid_window_counts.keys())
 
-    # Pass 1: discover windows, detect agents, and defer shared-PID hook assignment until all siblings are known
+    # Pass 1: discover windows, detect agents, and defer shared-PID prev_kind fallback until title-claimed CLIs are counted
     pending_rows: list[dict[str, Any]] = []
+    shared_claimed: dict[tuple[int, str], int] = {}
+    shared_fallbacks: list[dict[str, Any]] = []
     for c in clients:
         cls = (c.get("class") or "").lower()
         addr = c.get("address") or ""
@@ -554,19 +561,38 @@ def collect_terminal_agents(
 
         shared_pid = pid_window_counts.get(win_pid, 0) > 1
         # When multiple windows share one terminal PID, do not attribute a sibling's descendant process
-        # to plain shell windows; rely on window title, prior known kind (while matching CLI is alive),
-        # or braille spinner + live Claude descendant.
+        # to plain shell windows; let explicit title detections claim live CLIs first, then keep prev_kind
+        # fallbacks only when unclaimed live CLIs of that kind remain.
         det = detect_agent_in_window(title, [] if shared_pid else desc)
+        if not det and shared_pid and has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()) and _desc_has_kind(desc, "claude"):
+            det = ("claude", 0, "")
         if not det and shared_pid:
             prev_kind = str(prev_lookup.get(f"win:{addr}", {}).get("kind") or "")
-            if prev_kind and _desc_has_kind(desc, prev_kind):
-                det = (prev_kind, 0, "")
-            elif has_spinner(title) and BRAILLE_SPINNER_START_RE.match((title or "").lstrip()) and _desc_has_kind(desc, "claude"):
-                det = ("claude", 0, "")
+            live_cnt = _count_desc_kind(desc, prev_kind) if prev_kind else 0
+            if prev_kind and live_cnt > 0:
+                shared_fallbacks.append(
+                    {
+                        "addr": addr,
+                        "ws": ws,
+                        "title": title,
+                        "win_pid": win_pid,
+                        "shared_pid": True,
+                        "kind": prev_kind,
+                        "agent_pid": 0,
+                        "cwd": "",
+                        "pid_set": {win_pid} | {d[0] for d in desc},
+                        "hook": None,
+                        "suppress_idle_done": False,
+                        "live_cnt": live_cnt,
+                    }
+                )
+            continue
         if not det:
             continue
 
         kind, agent_pid, cwd = det
+        if shared_pid:
+            shared_claimed[(win_pid, kind)] = shared_claimed.get((win_pid, kind), 0) + 1
         pid_set = {win_pid} | {d[0] for d in desc}
         if agent_pid:
             pid_set.add(agent_pid)
@@ -585,6 +611,14 @@ def collect_terminal_agents(
                 "suppress_idle_done": False,
             }
         )
+
+    for fb in shared_fallbacks:
+        key = (fb["win_pid"], fb["kind"])
+        claimed = shared_claimed.get(key, 0)
+        if claimed < fb["live_cnt"]:
+            shared_claimed[key] = claimed + 1
+            fb.pop("live_cnt", None)
+            pending_rows.append(fb)
 
     # Pass 2: assign hooks cleanly (shared-PID windows require same-terminal PID ancestry)
     used_hooks: set[int] = set()
@@ -824,9 +858,35 @@ def _collect_t3_agents(
         }
         has_req_kind = "kind" in req_cols
         has_req_created = "created_at" in req_cols
+        has_req_payload = "payload_json" in req_cols
         req_kind_cmd_sql = "SUM(CASE WHEN req.kind = 'command' THEN 1 ELSE 0 END)" if has_req_kind else "COUNT(*)"
         req_kind_inp_sql = "SUM(CASE WHEN req.kind = 'user_input' THEN 1 ELSE 0 END)" if has_req_kind else "0"
         req_exclude_auth_sql = "AND COALESCE(req.kind, '') != 'auth_refresh'" if has_req_kind else ""
+        # Mirror T3's subagentAwaitsUser(): subagent user_input only blocks the user when userOnly=true,
+        # and only for non-provider-created subagents with an active run.
+        if has_req_kind:
+            child_user_input_ok = (
+                "COALESCE(json_extract(req.payload_json, '$.userOnly'), 0) = 1"
+                if has_req_payload
+                else "0"
+            )
+            req_child_gate_sql = (
+                "AND (COALESCE(json_extract(rt.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent' "
+                "     OR (COALESCE(json_extract(rt.payload_json, '$.creationSource'), '') != 'provider' "
+                "         AND rt.thread_id IN (SELECT thread_id FROM active_run_threads) "
+                f"         AND (COALESCE(req.kind, '') != 'user_input' OR {child_user_input_ok})))"
+            )
+        else:
+            req_child_gate_sql = (
+                "AND (COALESCE(json_extract(rt.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent' "
+                "     OR (COALESCE(json_extract(rt.payload_json, '$.creationSource'), '') != 'provider' "
+                "         AND rt.thread_id IN (SELECT thread_id FROM active_run_threads)))"
+            )
+        top_level_thread_sql = (
+            "AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent' "
+            "AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1 "
+            "AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) != 1"
+        )
         req_since_sql = "MIN(req.created_at)" if has_req_created else "NULL"
 
         recent_120_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
@@ -1078,6 +1138,7 @@ def _collect_t3_agents(
               LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = req.thread_id
               WHERE req.status = 'pending'
                 {req_exclude_auth_sql}
+                {req_child_gate_sql}
                 AND (rt.thread_id IS NULL OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL))
               GROUP BY CASE WHEN json_extract(rt.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                             THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), req.thread_id)
@@ -1113,8 +1174,7 @@ def _collect_t3_agents(
                 SELECT t.thread_id
                 FROM orchestration_v2_projection_threads t
                 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                  AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
-                       OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
+                  {top_level_thread_sql}
                 ORDER BY t.updated_at DESC
                 LIMIT 40
               )
@@ -1168,8 +1228,7 @@ def _collect_t3_agents(
             LEFT JOIN pending_outbox_turns pot ON pot.thread_id = t.thread_id
             LEFT JOIN pending_bg_tasks pbg ON pbg.thread_id = t.thread_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-              AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
-                   OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent')
+              {top_level_thread_sql}
             ORDER BY t.updated_at DESC
             """
         ).fetchall()
@@ -1330,24 +1389,10 @@ def _collect_t3_agents(
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = latest_sub_completed_ts or completed_ts or updated_ts
         elif run_status == "completed" and not settled and completed_ts > min_done_ts:
-            # Do not let already-acked threads consume one of the 5 fresh ready slots
-            already_acked = acked_map.get(aid, 0.0) >= completed_ts
-            if not already_acked:
-                if unacked_done_count >= 5:
-                    status = "idle"
-                    detail = proj
-                    ref_ts = completed_ts
-                else:
-                    unacked_done_count += 1
-                    status = "done"
-                    detail = proj
-                    ref_ts = completed_ts
-                    event_ts = completed_ts
-            else:
-                status = "done"
-                detail = proj
-                ref_ts = completed_ts
-                event_ts = completed_ts
+            status = "done"
+            detail = proj
+            ref_ts = completed_ts
+            event_ts = completed_ts
         else:
             # Keep recent completed/idle T3 threads in idle so Swarmbar search can jump to them
             if idle_t3_count >= 30:
@@ -2029,7 +2074,7 @@ def cmd_hook(event: str) -> None:
         if ntype == "idle_prompt" or "waiting for your input" in msg.lower():
             status = "idle"
             message = ""
-        else:
+        elif ntype in ("", "permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"):
             status = "waiting"
             message = msg or ("Permission needed" if "perm" in ntype else "Needs your input")
             waiting_tool = hook_tool
@@ -2037,6 +2082,10 @@ def cmd_hook(event: str) -> None:
                 tm = re.search(r"\bto use ([A-Za-z0-9_.-]+)", msg)
                 if tm:
                     waiting_tool = tm.group(1)
+        else:
+            # Informational notifications (auth_success, agent_completed, elicitation_complete, quota_auto_resume_*, etc.)
+            # must not turn the session into a sticky Needs-input state.
+            return
     elif ev in ("stop", "done", "finished"):
         status = "done"
         message = ""
@@ -2080,13 +2129,19 @@ def cmd_hook(event: str) -> None:
             prev = json.loads(target.read_text(encoding="utf-8"))
             if float(prev.get("ts", 0)) > now_ts:
                 return
-            # Do not let a subagent or unrelated concurrent PostToolUse erase an active permission prompt
-            if ev == "posttooluse" and prev.get("status") == "waiting":
-                if is_subagent_hook:
+            # Guard against PostToolUse overwriting finished/idle sessions (subagents) or unrelated pending prompts
+            if ev == "posttooluse":
+                prev_st = prev.get("status")
+                if is_subagent_hook and prev_st in ("done", "idle"):
                     return
-                prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
-                if prev_wtool and hook_tool.lower() != prev_wtool:
-                    return
+                if prev_st == "waiting":
+                    prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
+                    if is_subagent_hook:
+                        # Subagent PostToolUse clears waiting only when it matches the exact awaited tool
+                        if not prev_wtool or hook_tool.lower() != prev_wtool:
+                            return
+                    elif prev_wtool and hook_tool.lower() != prev_wtool:
+                        return
     except Exception:
         pass
     _atomic_write_json(target, rec)

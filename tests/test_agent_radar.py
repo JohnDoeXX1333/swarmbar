@@ -1106,8 +1106,8 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 # Concurrent Read PostToolUse must keep waiting
                 r2 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Read"})
                 self.assertEqual(r2["status"], "waiting")
-                # Subagent Bash PostToolUse must keep waiting
-                r3 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Bash", "agent_id": "sub-1"})
+                # Subagent unrelated-tool PostToolUse must keep waiting
+                r3 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Read", "agent_id": "sub-1"})
                 self.assertEqual(r3["status"], "waiting")
                 # Main-agent Bash PostToolUse clears waiting -> working
                 r4 = fire_hook("posttooluse", {"session_id": "s1", "tool_name": "Bash"})
@@ -1200,6 +1200,88 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertNotIn("t3:th-can", {n["agentId"] for n in s3["nudges"]})
                 self.assertNotIn("t3:th-mreq", {n["agentId"] for n in s3["nudges"]})
                 self.assertTrue(by3["t3:th-mreq"]["acked"])
+
+    def test_round6_subagent_posttool_info_notif_ghost_claude_cap_and_lineage(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "hooks"
+            with (
+                mock.patch.object(ar, "HOOKS_DIR", hdir),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                def fire_hook(ev: str, payload: dict) -> dict | None:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(payload)
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    fp = hdir / f"{payload['session_id']}.json"
+                    return json.loads(fp.read_text()) if fp.exists() else None
+
+                # 1. Stop -> subagent PostToolUse MUST NOT overwrite done -> working
+                fire_hook("stop", {"session_id": "bg1"})
+                after_sub = fire_hook("posttooluse", {"session_id": "bg1", "tool_name": "Read", "agent_id": "sub-9"})
+                self.assertEqual(after_sub["status"], "done")
+
+                # 2. Informational Claude notifications MUST NOT create sticky waiting
+                for ntype in ("auth_success", "agent_completed", "elicitation_complete", "quota_auto_resume_fired"):
+                    after_info = fire_hook("notification", {"session_id": "bg1", "notification_type": ntype, "message": "info"})
+                    self.assertEqual(after_info["status"], "done")
+
+                # 3. Subagent PostToolUse matching exact waiting_tool DOES clear waiting -> working
+                fire_hook("notification", {"session_id": "bg2", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+                cleared = fire_hook("posttooluse", {"session_id": "bg2", "tool_name": "Bash", "agent_id": "sub-2"})
+                self.assertEqual(cleared["status"], "working")
+
+            # 4. Shared-PID ghost Claude: Claude exits in A (now shell path), still alive in B -> A dropped, B gets waiting hook
+            clients = [
+                {"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 2}, "title": "~/work/repo-a", "pid": 700},
+                {"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 2}, "title": "✳ Fix login", "pid": 700},
+            ]
+            children = {700: [701, 702]}
+            info = {
+                700: ("ghostty", "ghostty", "/tmp"),
+                701: ("zsh", "zsh", "/home/dev/repo-a"),
+                702: ("claude", "/usr/bin/claude", "/home/dev/repo-b"),
+            }
+            prev_map = {"win:0xA": {"kind": "claude", "status": "idle"}, "win:0xB": {"kind": "claude", "status": "working"}}
+            hook_b = {"kind": "claude", "status": "waiting", "ts": now - 2, "message": "Approve", "cwd": "/home/dev/repo-b", "agent_pid": 702, "ancestors": [702, 700]}
+            agents, _ = ar.collect_terminal_agents(clients, children, info, [hook_b], now, prev_map=prev_map)
+            self.assertEqual([a["id"] for a in agents], ["win:0xB"])
+            self.assertEqual(agents[0]["status"], "waiting")
+
+            # 5. T3: 7 completions ALL become done (no 5-slot cap drop), coordinator-answered child user_input ignored,
+            #    and sideChat / workflowStep threads excluded from top-level rows
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN payload_json TEXT")
+            for i in range(7):
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,'p1',?,'antigravity',?,NULL,NULL,'{}')", (f"th-d{i}", f"Done {i}", iso_ago(10 + i)))
+                conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,1,'completed',?,?)", (f"rd-{i}", f"th-d{i}", iso_ago(60), iso_ago(10 + i)))
+            # Coordinator-answered child user_input (userOnly absent/false) MUST NOT flip root to waiting
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-coord','p1','Coord Root','antigravity',?,NULL,NULL,'{}')", (iso_ago(5),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rcoord','th-coord',1,'running',?,NULL)", (iso_ago(20),))
+            sub_p = json.dumps({"creationSource": "mcp", "lineage": {"parentThreadId": "th-coord", "rootThreadId": "th-coord", "relationshipToParent": "subagent"}})
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-csub','p1','Coord Sub','claudeAgent',?,NULL,NULL,?)", (iso_ago(5), sub_p))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rcsub','th-csub',1,'running',?,NULL)", (iso_ago(15),))
+            conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-coord','th-csub','user_input','pending',?,'{}')", (iso_ago(4),))
+            # sideChat and workflowStep threads MUST NOT appear as top-level agents
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-side','p1','Side Chat','antigravity',?,NULL,NULL,?)", (iso_ago(3), json.dumps({"lineage": {"sideChat": True}})))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rside','th-side',1,'completed',?,?)", (iso_ago(10), iso_ago(3)))
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-wf','p1','WF Step','antigravity',?,NULL,NULL,?)", (iso_ago(3), json.dumps({"lineage": {"workflowStep": True}})))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('rwf','th-wf',1,'completed',?,?)", (iso_ago(10), iso_ago(3)))
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(ar, "T3_DB", db):
+                t3_rows = ar.collect_t3_agents({"workspace": 2, "address": "0x2"}, now, {})
+            by_id = {a["id"]: a for a in t3_rows}
+            for i in range(7):
+                self.assertEqual(by_id[f"t3:th-d{i}"]["status"], "done")
+            self.assertEqual(by_id["t3:th-coord"]["status"], "working")
+            self.assertNotIn("t3:th-side", by_id)
+            self.assertNotIn("t3:th-wf", by_id)
 
 
 if __name__ == "__main__":

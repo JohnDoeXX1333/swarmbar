@@ -1083,6 +1083,7 @@ Scope {
                                     onTextChanged: {
                                         agentsScope.searchQuery = text
                                         agentsScope.selectedIndex = 0
+                                        agentsScope.selectedAgentId = ""
                                         agentsScope.rebuildVisible()
                                     }
 

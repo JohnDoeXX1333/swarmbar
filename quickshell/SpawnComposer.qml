@@ -90,9 +90,12 @@ ColumnLayout {
         if (projectsList.length > 0 && (!userPickedProject || !projectExists(selectedProjectId))) {
             selectedProjectId = defs.projectId || projectsList[0].id
         }
+        const prevModelKey = selectedModelKey
         if (modelsList.length > 0 && (!userPickedModel || !modelExists(selectedModelKey))) {
             selectedModelKey = defs.modelKey || modelsList[0].key
-            syncEffortDefault(false)
+            if (!userPickedEffort || selectedModelKey !== prevModelKey) {
+                syncEffortDefault(false)
+            }
         } else if (modelsList.length > 0 && !userPickedEffort) {
             syncEffortDefault(false)
         }
