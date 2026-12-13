@@ -36,8 +36,8 @@ if [[ ! -f "$QS_DIR/qmldir" ]]; then
     stem="${base%.qml}"
     [[ "$stem" == "shell" || "$stem" == "shell.example" ]] && continue
     [[ "$stem" =~ ^[A-Z][A-Za-z0-9_]*$ ]] || continue
-    grep -Eq "(^| )${stem} " "$QS_DIR/qmldir" && continue
-    if head -n 5 "$qml" | grep -Eiq '^[[:space:]]*pragma[[:space:]]+Singleton\b'; then
+    grep -Eq "^[[:space:]]*(singleton[[:space:]]+)?${stem}[[:space:]]+" "$QS_DIR/qmldir" && continue
+    if grep -Eiq '^[[:space:]]*pragma[[:space:]]+Singleton\b' "$qml"; then
       echo "singleton $stem 1.0 $base" >> "$QS_DIR/qmldir"
     else
       echo "$stem 1.0 $base" >> "$QS_DIR/qmldir"
@@ -47,12 +47,12 @@ else
   if [[ -s "$QS_DIR/qmldir" && -n "$(tail -c1 "$QS_DIR/qmldir")" ]]; then
     printf '\n' >> "$QS_DIR/qmldir"
   fi
-  grep -q "singleton Theme " "$QS_DIR/qmldir" || echo "singleton Theme 1.0 Theme.qml" >> "$QS_DIR/qmldir"
-  grep -q "singleton Swarm " "$QS_DIR/qmldir" || echo "singleton Swarm 1.0 Swarm.qml" >> "$QS_DIR/qmldir"
-  grep -q "SwarmGlyph " "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"
-  grep -q "SpawnComposer " "$QS_DIR/qmldir" || echo "SpawnComposer 1.0 SpawnComposer.qml" >> "$QS_DIR/qmldir"
-  grep -q "AgentsOverlay " "$QS_DIR/qmldir" || echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
-  grep -q "NotificationsOverlay " "$QS_DIR/qmldir" || echo "NotificationsOverlay 1.0 NotificationsOverlay.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*singleton[[:space:]]+Theme[[:space:]]+' "$QS_DIR/qmldir" || echo "singleton Theme 1.0 Theme.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*singleton[[:space:]]+Swarm[[:space:]]+' "$QS_DIR/qmldir" || echo "singleton Swarm 1.0 Swarm.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*(singleton[[:space:]]+)?SwarmGlyph[[:space:]]+' "$QS_DIR/qmldir" || echo "SwarmGlyph 1.0 SwarmGlyph.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*(singleton[[:space:]]+)?SpawnComposer[[:space:]]+' "$QS_DIR/qmldir" || echo "SpawnComposer 1.0 SpawnComposer.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*(singleton[[:space:]]+)?AgentsOverlay[[:space:]]+' "$QS_DIR/qmldir" || echo "AgentsOverlay 1.0 AgentsOverlay.qml" >> "$QS_DIR/qmldir"
+  grep -Eq '^[[:space:]]*(singleton[[:space:]]+)?NotificationsOverlay[[:space:]]+' "$QS_DIR/qmldir" || echo "NotificationsOverlay 1.0 NotificationsOverlay.qml" >> "$QS_DIR/qmldir"
 fi
 
 echo ""

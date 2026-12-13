@@ -10,6 +10,7 @@ import html
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -269,7 +270,8 @@ def scan_proc_tree() -> tuple[dict[int, list[int]], dict[int, tuple[str, str, st
             ppid = int(rest[1])
             children.setdefault(ppid, []).append(pid)
             cmd_raw = (proc / name / "cmdline").read_bytes()
-            cmd = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            cmd_parts = [p.decode("utf-8", errors="ignore") for p in cmd_raw.split(b"\x00") if p]
+            cmd = "\x00".join(cmd_parts)
             try:
                 cwd = os.readlink(f"/proc/{pid}/cwd")
             except Exception:
@@ -441,8 +443,19 @@ def get_hypr_clients() -> tuple[list[dict[str, Any]], str, str, bool]:
 RUNTIME_BINS = {"node", "nodejs", "bun", "deno", "python", "python3", "env", "npx", "bunx"}
 
 
+def _split_cmd_argv(cmd: str) -> list[str]:
+    if not cmd:
+        return []
+    if "\x00" in cmd:
+        return [p for p in cmd.split("\x00") if p]
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return cmd.strip().split()
+
+
 def _argv_bin_names(cmd: str) -> tuple[str, str]:
-    parts = (cmd or "").strip().split()
+    parts = _split_cmd_argv(cmd)
     if not parts:
         return "", ""
     b0 = Path(parts[0]).name.lower()
@@ -458,7 +471,7 @@ def _argv_bin_names(cmd: str) -> tuple[str, str]:
 
 def _detect_proc_kind(comm: str, cmd: str) -> str:
     c_low = (comm or "").lower()
-    cmd_low = (cmd or "").lower()
+    cmd_low = (cmd or "").replace("\x00", " ").lower()
     b0, b1 = _argv_bin_names(cmd)
     if c_low == "claude" or b0 == "claude" or b1 in ("claude", "claude.js", "claude-code"):
         return "claude"
@@ -477,14 +490,69 @@ def _detect_proc_kind(comm: str, cmd: str) -> str:
     return ""
 
 
+CLAUDE_VAL_FLAGS = {
+    "-m", "--model", "--output-format", "--input-format", "--permission-mode",
+    "--allowedtools", "--disallowedtools", "--system-prompt", "--append-system-prompt",
+    "--add-dir", "--resume", "-r", "--mcp-config", "--settings", "--effort",
+    "--max-turns", "--max-budget-usd", "--session-id", "--fallback-model", "--agent",
+}
+CODEX_VAL_FLAGS = {
+    "-m", "--model", "-c", "--config", "-p", "--profile", "-C", "--cd",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
+    "--local-provider", "--add-dir",
+}
+
+
 def _is_oneshot_agent_cmd(kind: str, cmd: str) -> bool:
-    c = (cmd or "").strip()
-    if not c:
+    if not cmd:
         return False
+    exact_argv = "\x00" in cmd
+    parts = _split_cmd_argv(cmd)
+    if len(parts) < 2:
+        return False
+    idx = 1
+    b0 = Path(parts[0]).name.lower()
+    if b0 in RUNTIME_BINS:
+        while idx < len(parts) and parts[idx].startswith("-"):
+            idx += 1
+        idx += 1  # skip script path
+    args = parts[idx:]
+    if not args:
+        return False
+
     if kind == "claude":
-        return bool(re.search(r"(?:^|\s)(?:-p|--print)(?:\s|$)", c))
+        if exact_argv:
+            for tok in args:
+                if tok == "--":
+                    break
+                if tok in ("-p", "--print"):
+                    return True
+            return False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok in ("-p", "--print"):
+                return True
+            if tok.startswith("-"):
+                i += 2 if tok.lower() in CLAUDE_VAL_FLAGS else 1
+                continue
+            break  # first positional prompt argument starts here
+        return False
+
     if kind == "codex":
-        return bool(re.search(r"(?:^|\s)exec(?:\s|$)", c))
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok.startswith("-"):
+                i += 2 if tok in CODEX_VAL_FLAGS else 1
+                continue
+            return tok == "exec"
+        return False
+
     return False
 
 
@@ -714,7 +782,9 @@ def collect_terminal_agents(
         outer_agents = _outer_interactive_desc_agents(desc, children, win_pid)
         if len(outer_agents) > 1:
             claimed_addrs.add(addr)
-            primary_idx = 0
+            # Only bind the window title to a pane when cwd basename unambiguously matches it;
+            # otherwise keep every pane ambiguous so one tab's spinner or '✳' never overrides another.
+            primary_idx = -1
             for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents):
                 base = Path(acwd).name if acwd and acwd != home else ""
                 if base and _title_matches_cwd_base(title, base):
@@ -1020,7 +1090,24 @@ def collect_terminal_agents(
                     and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
                 ]
             )
-            if unbound_wait:
+            # When a sibling waiting hook suppresses idle-to-done promotion (or a prior unbound done row
+            # already exists), also surface fresh unbound 'done' hooks so sibling completions are never lost.
+            unbound_done = (
+                []
+                if all_spinning
+                else [
+                    (idx, h)
+                    for idx, h in eligible
+                    if idx not in used_hooks
+                    and h.get("status") == "done"
+                    and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
+                    and (
+                        bool(unbound_wait)
+                        or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
+                    )
+                ]
+            )
+            if unbound_wait or unbound_done:
                 for urow in unmatched_rows:
                     urow["suppress_idle_done"] = True
                 anchor = unmatched_rows[0]
@@ -1040,6 +1127,29 @@ def collect_terminal_agents(
                             "project": h_proj,
                             "status": "waiting",
                             "detail": h_msg,
+                            "workspace": anchor["ws"],
+                            "address": anchor["addr"],
+                            "ambiguousAddress": True,
+                            "threadId": "",
+                            "updatedAt": h_ts,
+                            "eventTs": h_ts,
+                        }
+                    )
+                for idx, h in unbound_done:
+                    used_hooks.add(idx)
+                    h_ts = float(h.get("ts", 0))
+                    h_cwd = h.get("cwd") or ""
+                    h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
+                    h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
+                    unbound_waiting_agents.append(
+                        {
+                            "id": f"hook:{kind}:{h_pid}",
+                            "source": "terminal",
+                            "kind": kind,
+                            "title": h_proj or f"{kind.capitalize()} session",
+                            "project": h_proj,
+                            "status": "done",
+                            "detail": h_proj,
                             "workspace": anchor["ws"],
                             "address": anchor["addr"],
                             "ambiguousAddress": True,
@@ -1081,7 +1191,7 @@ def collect_terminal_agents(
                     event_ts = h_ts
             elif h_status == "working" and age < 1800:
                 # Claude sets '✳' in window title strictly when back at the idle prompt
-                if kind == "claude" and title.lstrip().startswith("✳") and age > 6:
+                if not is_ambig and kind == "claude" and title.lstrip().startswith("✳") and age > 6:
                     status = "idle"
                     updated_at = h_ts
                 else:
@@ -2507,7 +2617,6 @@ def cmd_hook(event: str) -> None:
 
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
     safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in session_id)[:64]
-    now_ts = time.time()
     rec = {
         "session_id": session_id,
         "kind": payload.get("kind", "claude"),
@@ -2519,34 +2628,46 @@ def cmd_hook(event: str) -> None:
         "pid": os.getppid(),
         "agent_pid": agent_pid,
         "ancestors": ancestors,
-        "ts": now_ts,
+        "ts": 0.0,
     }
     target = HOOKS_DIR / f"{safe_id}.json"
-    try:
-        if target.exists():
-            prev = json.loads(target.read_text(encoding="utf-8"))
-            if float(prev.get("ts", 0)) > now_ts:
-                return
-            # Guard against PostToolUse overwriting finished/idle sessions (subagents) or unrelated pending prompts
-            if ev == "posttooluse":
-                prev_st = prev.get("status")
-                if is_subagent_hook and prev_st in ("done", "idle"):
-                    return
-                if prev_st == "waiting":
-                    prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
-                    prev_wagent = str(prev.get("waiting_agent_id") or "").strip()
-                    if hook_agent_id != prev_wagent:
+    lock_path = HOOKS_DIR / f".{safe_id}.lock"
+    import fcntl
+    wrote = False
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            now_ts = time.time()
+            rec["ts"] = now_ts
+            try:
+                if target.exists():
+                    prev = json.loads(target.read_text(encoding="utf-8"))
+                    if float(prev.get("ts", 0)) > now_ts:
                         return
-                    if is_subagent_hook:
-                        # Subagent PostToolUse clears waiting only when it matches the exact awaited tool
-                        if not prev_wtool or hook_tool.lower() != prev_wtool:
+                    # Guard against PostToolUse overwriting finished/idle sessions (subagents) or unrelated pending prompts
+                    if ev == "posttooluse":
+                        prev_st = prev.get("status")
+                        if is_subagent_hook and prev_st in ("done", "idle"):
                             return
-                    elif prev_wtool and hook_tool.lower() != prev_wtool:
-                        return
-    except Exception:
-        pass
-    _atomic_write_json(target, rec)
-    signal_waybar()
+                        if prev_st == "waiting":
+                            prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
+                            prev_wagent = str(prev.get("waiting_agent_id") or "").strip()
+                            if hook_agent_id != prev_wagent:
+                                return
+                            if is_subagent_hook:
+                                # Subagent PostToolUse clears waiting only when it matches the exact awaited tool
+                                if not prev_wtool or hook_tool.lower() != prev_wtool:
+                                    return
+                            elif prev_wtool and hook_tool.lower() != prev_wtool:
+                                return
+            except Exception:
+                pass
+            _atomic_write_json(target, rec)
+            wrote = True
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    if wrote:
+        signal_waybar()
 
 
 # T3 Code spawn discovery and background launch

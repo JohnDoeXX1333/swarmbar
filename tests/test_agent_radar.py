@@ -1551,6 +1551,124 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(s3["agents"][0]["status"], "waiting")
                 self.assertEqual(s3["nudges"], [])
 
+    def test_round10_multi_tab_title_isolation_sibling_done_and_oneshot_argv(self) -> None:
+        now = time.time()
+        # 1. Multi-tab single window where topic title matches neither cwd: spinner or '✳' on active tab
+        #    MUST NOT mask background tab A's waiting hook OR flip tab A's working hook to idle!
+        c_spin = [{"class": "kitty", "address": "0xA", "workspace": {"id": 2}, "title": "⠐ Refactor tests", "pid": 2000}]
+        c_idle = [{"class": "kitty", "address": "0xA", "workspace": {"id": 2}, "title": "✳ Refactor tests", "pid": 2000}]
+        ch_tab = {2000: [2001, 2002]}
+        inf_tab = {
+            2000: ("kitty", "kitty", "/tmp"),
+            2001: ("claude", "/usr/bin/claude", "/home/u/alpha"),
+            2002: ("claude", "/usr/bin/claude", "/home/u/beta"),
+        }
+        h_wait = [
+            {"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Approve", "cwd": "/home/u/alpha", "agent_pid": 2001, "ancestors": [2001, 2000]},
+            {"kind": "claude", "status": "working", "ts": now - 4, "message": "Running", "cwd": "/home/u/beta", "agent_pid": 2002, "ancestors": [2002, 2000]},
+        ]
+        ag_w, _ = ar.collect_terminal_agents(c_spin, ch_tab, inf_tab, h_wait, now)
+        by_w = {a["id"]: a for a in ag_w}
+        self.assertEqual(by_w["pane:0xA:2001"]["status"], "waiting")
+        self.assertEqual(by_w["pane:0xA:2002"]["status"], "working")
+
+        h_work = [
+            {"kind": "claude", "status": "working", "ts": now - 60, "message": "Running", "cwd": "/home/u/alpha", "agent_pid": 2001, "ancestors": [2001, 2000]},
+            {"kind": "claude", "status": "done", "ts": now - 3, "message": "", "cwd": "/home/u/beta", "agent_pid": 2002, "ancestors": [2002, 2000]},
+        ]
+        ag_i, _ = ar.collect_terminal_agents(c_idle, ch_tab, inf_tab, h_work, now)
+        by_i = {a["id"]: a for a in ag_i}
+        self.assertEqual(by_i["pane:0xA:2001"]["status"], "working")
+        self.assertEqual(by_i["pane:0xA:2002"]["status"], "done")
+
+        # 2. _is_oneshot_agent_cmd must preserve argv boundaries and NOT treat interactive prompts as one-shot
+        self.assertFalse(ar._is_oneshot_agent_cmd("codex", "codex\x00fix the exec helper"))
+        self.assertFalse(ar._is_oneshot_agent_cmd("codex", "codex fix the exec helper"))
+        self.assertTrue(ar._is_oneshot_agent_cmd("codex", "codex\x00exec\x00fix tests"))
+        self.assertTrue(ar._is_oneshot_agent_cmd("codex", "codex --model gpt-5 exec fix"))
+        self.assertFalse(ar._is_oneshot_agent_cmd("claude", "claude\x00explain what grep -p does"))
+        self.assertFalse(ar._is_oneshot_agent_cmd("claude", "claude explain what grep -p does"))
+        self.assertTrue(ar._is_oneshot_agent_cmd("claude", "claude\x00-p\x00summarize"))
+        self.assertTrue(ar._is_oneshot_agent_cmd("claude", "/usr/bin/claude --model sonnet -p summarize"))
+
+        # 3. Shared-PID sibling waiting hook MUST NOT swallow another sibling's fresh 'done' hook (and persists after approval)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ch_sh = {2100: [2101, 2102]}
+            inf_sh = {
+                2100: ("ghostty", "ghostty", "/tmp"),
+                2101: ("claude", "/usr/bin/claude", "/home/u/alpha"),
+                2102: ("claude", "/usr/bin/claude", "/home/u/beta"),
+            }
+            c_both_spin = [
+                {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "⠂ Fix login", "pid": 2100},
+                {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "⠐ Write docs", "pid": 2100},
+            ]
+            c_a_wait_b_spin = [
+                {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "✳ Fix login", "pid": 2100},
+                {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "⠐ Write docs", "pid": 2100},
+            ]
+            c_both_idle = [
+                {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "✳ Fix login", "pid": 2100},
+                {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "✳ Write docs", "pid": 2100},
+            ]
+            c_a_spin_b_idle = [
+                {"class": "com.mitchellh.ghostty", "address": "0x1", "workspace": {"id": 1}, "title": "⠂ Fix login", "pid": 2100},
+                {"class": "com.mitchellh.ghostty", "address": "0x2", "workspace": {"id": 2}, "title": "✳ Write docs", "pid": 2100},
+            ]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "scan_proc_tree", return_value=(ch_sh, inf_sh)),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(c_both_spin, "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=[]),
+                ):
+                    ar.build_snapshot(emit_nudges=True)
+
+                h_step2 = [{"kind": "claude", "status": "waiting", "ts": now - 5, "message": "Approve", "cwd": "/home/u/alpha", "agent_pid": 2101, "ancestors": [2101, 2100]}]
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(c_a_wait_b_spin, "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=h_step2),
+                ):
+                    s2 = ar.build_snapshot(emit_nudges=True)
+                self.assertIn("hook:claude:2101", {a["id"] for a in s2["agents"]})
+
+                # Step 3: B finishes with a Stop hook while A is still waiting -> B's completion MUST surface + nudge!
+                h_step3 = [
+                    {"kind": "claude", "status": "done", "ts": now - 2, "message": "", "cwd": "/home/u/beta", "agent_pid": 2102, "ancestors": [2102, 2100]},
+                    h_step2[0],
+                ]
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(c_both_idle, "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=h_step3),
+                ):
+                    s3 = ar.build_snapshot(emit_nudges=True)
+                by_s3 = {a["id"]: a for a in s3["agents"]}
+                self.assertEqual(by_s3["hook:claude:2102"]["status"], "done")
+                self.assertIn("hook:claude:2102", {n["agentId"] for n in s3["nudges"]})
+
+                # Step 4: A is approved and working -> B's done row stays visible cleanly without re-nudging
+                h_step4 = [
+                    {"kind": "claude", "status": "working", "ts": now - 1, "message": "Running", "cwd": "/home/u/alpha", "agent_pid": 2101, "ancestors": [2101, 2100]},
+                    h_step3[0],
+                ]
+                with (
+                    mock.patch.object(ar, "get_hypr_clients", return_value=(c_a_spin_b_idle, "", "", True)),
+                    mock.patch.object(ar, "load_hooks", return_value=h_step4),
+                ):
+                    s4 = ar.build_snapshot(emit_nudges=True)
+                by_s4 = {a["id"]: a for a in s4["agents"]}
+                self.assertEqual(by_s4["hook:claude:2102"]["status"], "done")
+                self.assertEqual(s4["nudges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
