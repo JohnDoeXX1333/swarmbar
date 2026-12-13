@@ -780,10 +780,12 @@ def collect_terminal_agents(
         # Dedicated (non-shared-PID) terminal window: check for multiple sibling interactive agents
         # (split panes or tabs inside one window) so a blocked pane/tab is never masked by another.
         outer_agents = _outer_interactive_desc_agents(desc, children, win_pid)
+        prev_win_pid = int(prev_lookup.get(f"win:{addr}", {}).get("agentPid") or 0)
         if len(outer_agents) > 1:
             claimed_addrs.add(addr)
             # Only bind the window title to a pane when cwd basename unambiguously matches it;
-            # otherwise keep every pane ambiguous so one tab's spinner or '✳' never overrides another.
+            # keep row_id strictly bound to agent_pid (never swapped by tab title) so state,
+            # acks, and sticky toasts stay attached to the same agent across tab switches.
             primary_idx = -1
             for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents):
                 base = Path(acwd).name if acwd and acwd != home else ""
@@ -794,9 +796,10 @@ def collect_terminal_agents(
                 sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
                 base = Path(acwd).name if acwd and acwd != home else ""
                 is_primary = idx_a == primary_idx
+                row_id = f"win:{addr}" if (prev_win_pid and apid == prev_win_pid) else f"pane:{addr}:{apid}"
                 pending_rows.append(
                     {
-                        "row_id": f"win:{addr}" if is_primary else f"pane:{addr}:{apid}",
+                        "row_id": row_id,
                         "addr": addr,
                         "ws": ws,
                         "title": title if is_primary else (base or akind.capitalize()),
@@ -819,11 +822,17 @@ def collect_terminal_agents(
 
         kind, agent_pid, cwd = det
         claimed_addrs.add(addr)
+        single_row_id = (
+            f"pane:{addr}:{agent_pid}"
+            if (agent_pid and f"pane:{addr}:{agent_pid}" in prev_lookup)
+            else f"win:{addr}"
+        )
         pid_set = {win_pid} | {d[0] for d in desc}
         if agent_pid:
             pid_set.add(agent_pid)
         pending_rows.append(
             {
+                "row_id": single_row_id,
                 "addr": addr,
                 "ws": ws,
                 "title": title,
@@ -1074,90 +1083,94 @@ def collect_terminal_agents(
                 if h.get("cwd"):
                     unmatched_rows[0]["cwd"] = h["cwd"]
                 break
-        elif len(unmatched_rows) >= 1:
-            # Multiple ambiguous sibling windows (or extra untitled live CLIs) on the same PID:
-            # if every window is actively spinning and no extra untitled CLI exists, an approved prompt
-            # is already running so skip emitting a stale unbound waiting row.
-            all_spinning = unambiguous_count and all(has_spinner(urow["title"]) for urow in unmatched_rows)
-            unbound_wait = (
-                []
-                if all_spinning
-                else [
-                    (idx, h)
-                    for idx, h in eligible
-                    if idx not in used_hooks
-                    and h.get("status") == "waiting"
-                    and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
-                ]
-            )
-            # When a sibling waiting hook suppresses idle-to-done promotion (or a prior unbound done row
-            # already exists), also surface fresh unbound 'done' hooks so sibling completions are never lost.
-            unbound_done = (
-                []
-                if all_spinning
-                else [
-                    (idx, h)
-                    for idx, h in eligible
-                    if idx not in used_hooks
-                    and h.get("status") == "done"
-                    and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
-                    and (
-                        bool(unbound_wait)
-                        or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
-                    )
-                ]
-            )
-            if unbound_wait or unbound_done:
-                for urow in unmatched_rows:
-                    urow["suppress_idle_done"] = True
-                anchor = unmatched_rows[0]
-                for idx, h in unbound_wait:
-                    used_hooks.add(idx)
-                    h_ts = float(h.get("ts", 0))
-                    h_cwd = h.get("cwd") or ""
-                    h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                    h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
-                    h_msg = h.get("message") or "Needs approval"
-                    unbound_waiting_agents.append(
-                        {
-                            "id": f"hook:{kind}:{h_pid}",
-                            "source": "terminal",
-                            "kind": kind,
-                            "title": h_proj or f"{kind.capitalize()} session",
-                            "project": h_proj,
-                            "status": "waiting",
-                            "detail": h_msg,
-                            "workspace": anchor["ws"],
-                            "address": anchor["addr"],
-                            "ambiguousAddress": True,
-                            "threadId": "",
-                            "updatedAt": h_ts,
-                            "eventTs": h_ts,
-                        }
-                    )
-                for idx, h in unbound_done:
-                    used_hooks.add(idx)
-                    h_ts = float(h.get("ts", 0))
-                    h_cwd = h.get("cwd") or ""
-                    h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                    h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
-                    unbound_waiting_agents.append(
-                        {
-                            "id": f"hook:{kind}:{h_pid}",
-                            "source": "terminal",
-                            "kind": kind,
-                            "title": h_proj or f"{kind.capitalize()} session",
-                            "project": h_proj,
-                            "status": "done",
-                            "detail": h_proj,
-                            "workspace": anchor["ws"],
-                            "address": anchor["addr"],
-                            "ambiguousAddress": True,
-                            "threadId": "",
-                            "updatedAt": h_ts,
-                            "eventTs": h_ts,
-                        }
-                    )
+
+        # 2c. Surface any remaining unbound waiting hooks (and sibling done hooks when waiting or extra
+        #     untitled CLIs exist), even when all titled windows in group_rows already bound in 2a.
+        #     Skip only when every unmatched window is actively spinning and no extra untitled CLI exists.
+        all_spinning = (
+            unambiguous_count
+            and bool(unmatched_rows)
+            and all(has_spinner(urow["title"]) for urow in unmatched_rows)
+        )
+        unbound_wait = (
+            []
+            if all_spinning
+            else [
+                (idx, h)
+                for idx, h in eligible
+                if idx not in used_hooks
+                and h.get("status") == "waiting"
+                and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
+            ]
+        )
+        unbound_done = (
+            []
+            if all_spinning
+            else [
+                (idx, h)
+                for idx, h in eligible
+                if idx not in used_hooks
+                and h.get("status") == "done"
+                and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
+                and (
+                    bool(unbound_wait)
+                    or not unambiguous_count
+                    or f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}" in prev_lookup
+                )
+            ]
+        )
+        if unbound_wait or unbound_done:
+            for urow in unmatched_rows:
+                urow["suppress_idle_done"] = True
+            unclaimed_wins = [w for w in shared_windows_by_pid.get(win_pid, []) if w["addr"] not in claimed_addrs]
+            anchor = unmatched_rows[0] if unmatched_rows else (unclaimed_wins[0] if unclaimed_wins else group_rows[0])
+            for idx, h in unbound_wait:
+                used_hooks.add(idx)
+                h_ts = float(h.get("ts", 0))
+                h_cwd = h.get("cwd") or ""
+                h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
+                h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
+                h_msg = h.get("message") or "Needs approval"
+                unbound_waiting_agents.append(
+                    {
+                        "id": f"hook:{kind}:{h_pid}",
+                        "source": "terminal",
+                        "kind": kind,
+                        "title": h_proj or f"{kind.capitalize()} session",
+                        "project": h_proj,
+                        "status": "waiting",
+                        "detail": h_msg,
+                        "workspace": anchor["ws"],
+                        "address": anchor["addr"],
+                        "ambiguousAddress": True,
+                        "threadId": "",
+                        "updatedAt": h_ts,
+                        "eventTs": h_ts,
+                    }
+                )
+            for idx, h in unbound_done:
+                used_hooks.add(idx)
+                h_ts = float(h.get("ts", 0))
+                h_cwd = h.get("cwd") or ""
+                h_proj = Path(h_cwd).name if h_cwd and h_cwd != home else ""
+                h_pid = int(h.get("agent_pid") or h.get("pid") or idx)
+                unbound_waiting_agents.append(
+                    {
+                        "id": f"hook:{kind}:{h_pid}",
+                        "source": "terminal",
+                        "kind": kind,
+                        "title": h_proj or f"{kind.capitalize()} session",
+                        "project": h_proj,
+                        "status": "done",
+                        "detail": h_proj,
+                        "workspace": anchor["ws"],
+                        "address": anchor["addr"],
+                        "ambiguousAddress": True,
+                        "threadId": "",
+                        "updatedAt": h_ts,
+                        "eventTs": h_ts,
+                    }
+                )
 
     for row in pending_rows:
         addr = row["addr"]
@@ -1229,6 +1242,7 @@ def collect_terminal_agents(
                 "workspace": ws,
                 "address": addr,
                 "ambiguousAddress": is_ambig,
+                "agentPid": int(row.get("agent_pid") or 0),
                 "threadId": "",
                 "updatedAt": updated_at,
                 "eventTs": event_ts,
@@ -1969,6 +1983,9 @@ def _collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> tuple[list[d
         elif raw_status == "error":
             status = "error"
             detail = f"Herdr · {pane} error"
+        elif raw_status == "done":
+            status = "done"
+            detail = f"Herdr · {pane}"
         else:
             status = "idle"
             detail = f"Herdr · {pane}"
@@ -1986,6 +2003,7 @@ def _collect_herdr_agents(herdr_win: dict[str, Any], now: float) -> tuple[list[d
                 "address": herdr_win.get("address", ""),
                 "threadId": "",
                 "updatedAt": now,
+                "eventTs": 0.0,
             }
         )
     return agents, True
@@ -2328,6 +2346,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
 
             new_map[aid] = {
                 "kind": a.get("kind", ""),
+                "agentPid": int(a.get("agentPid") or 0),
                 "status": st,
                 "status_since": status_since,
                 "event_ts": event_ts,
@@ -2643,6 +2662,14 @@ def cmd_hook(event: str) -> None:
                 if target.exists():
                     prev = json.loads(target.read_text(encoding="utf-8"))
                     if float(prev.get("ts", 0)) > now_ts:
+                        return
+                    # Preserve an unread 'done' record when Claude fires its 60s idle_prompt reminder
+                    if (
+                        ev in ("notification", "waiting", "permission")
+                        and status == "idle"
+                        and prev.get("status") == "done"
+                        and (now_ts - float(prev.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
+                    ):
                         return
                     # Guard against PostToolUse overwriting finished/idle sessions (subagents) or unrelated pending prompts
                     if ev == "posttooluse":

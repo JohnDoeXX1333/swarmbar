@@ -1669,6 +1669,156 @@ class SwarmbarRegressionTests(unittest.TestCase):
                 self.assertEqual(by_s4["hook:claude:2102"]["status"], "done")
                 self.assertEqual(s4["nudges"], [])
 
+    def test_round11_idle_prompt_herdr_done_stable_pane_ids_and_shared_untitled_wait(self) -> None:
+        now = time.time()
+        # 1. Claude's 60s idle_prompt MUST NOT overwrite an unread 'done' hook record
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "hooks"
+            with (
+                mock.patch.object(ar, "HOOKS_DIR", hdir),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                def fire(ev: str, payload: dict) -> dict | None:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(payload)
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    fp = hdir / f"{payload['session_id']}.json"
+                    return json.loads(fp.read_text()) if fp.exists() else None
+
+                fire("stop", {"session_id": "ip1"})
+                after_idle = fire("notification", {"session_id": "ip1", "notification_type": "idle_prompt", "message": "Claude is waiting for your input"})
+                self.assertEqual(after_idle["status"], "done")
+
+        # 2. Herdr 'done' maps to done across blocked -> done, nudges once, and stays idle after ack
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seq = [
+                "PANE KIND STATUS TITLE\nw1:p2 claude working Build\n",
+                "PANE KIND STATUS TITLE\nw1:p2 claude blocked Build\n",
+                "PANE KIND STATUS TITLE\nw1:p2 claude done Build\n",
+                "PANE KIND STATUS TITLE\nw1:p2 claude done Build\n",
+            ]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                mock.patch.object(ar, "load_hooks", return_value=[]),
+                mock.patch.object(ar, "signal_waybar"),
+                mock.patch.object(ar.subprocess, "check_output", side_effect=seq),
+            ):
+                s1 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s1["agents"][0]["status"], "working")
+                s2 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s2["agents"][0]["status"], "waiting")
+                s3 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s3["agents"][0]["status"], "done")
+                self.assertEqual(len(s3["nudges"]), 1)
+                ar.cmd_ack("herdr:w1:p2")
+                s4 = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual(s4["agents"][0]["status"], "idle")
+                self.assertEqual(s4["nudges"], [])
+
+        # 3. Multi-agent dedicated window: row IDs MUST NOT flip on tab title switch or when a 2nd agent joins
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ch_m = {3000: [3001, 3002]}
+            inf_m = {
+                3000: ("ghostty", "ghostty", "/tmp"),
+                3001: ("claude", "/usr/bin/claude", "/home/u/frontend"),
+                3002: ("claude", "/usr/bin/claude", "/home/u/backend"),
+            }
+            h_m = [
+                {"kind": "claude", "status": "working", "ts": now - 10, "message": "Running", "cwd": "/home/u/frontend", "agent_pid": 3001, "ancestors": [3001, 3000]},
+                {"kind": "claude", "status": "idle", "ts": now - 60, "message": "", "cwd": "/home/u/backend", "agent_pid": 3002, "ancestors": [3002, 3000]},
+            ]
+            c_fe = [{"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "⠐ Fix frontend bug", "pid": 3000}]
+            c_be = [{"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "title": "✳ Refactor backend", "pid": 3000}]
+            with (
+                mock.patch.object(ar, "T3_DB", root / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root),
+                mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root),
+                mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                mock.patch.object(ar, "scan_proc_tree", return_value=(ch_m, inf_m)),
+                mock.patch.object(ar, "load_hooks", return_value=h_m),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c_fe, "", "", True)):
+                    m1 = ar.build_snapshot(emit_nudges=True)
+                with mock.patch.object(ar, "get_hypr_clients", return_value=(c_be, "", "", True)):
+                    m2 = ar.build_snapshot(emit_nudges=True)
+                by_m2 = {a["id"]: a for a in m2["agents"]}
+                self.assertEqual(set(by_m2.keys()), {"pane:0xA:3001", "pane:0xA:3002"})
+                self.assertEqual(by_m2["pane:0xA:3001"]["status"], "working")
+                self.assertEqual(by_m2["pane:0xA:3002"]["status"], "idle")
+                self.assertEqual(m2["nudges"], [])
+
+            # Starting a 2nd agent in a single-agent acked window preserves win:0xB identity & ack
+            root2 = Path(td) / "r2"
+            ch_1 = {3100: [3101]}
+            inf_1 = {3100: ("ghostty", "ghostty", "/tmp"), 3101: ("claude", "/usr/bin/claude", "/home/u/one")}
+            ch_2 = {3100: [3101, 3102]}
+            inf_2 = {
+                3100: ("ghostty", "ghostty", "/tmp"),
+                3101: ("claude", "/usr/bin/claude", "/home/u/one"),
+                3102: ("claude", "/usr/bin/claude", "/home/u/two"),
+            }
+            c_b = [{"class": "com.mitchellh.ghostty", "address": "0xB", "workspace": {"id": 1}, "title": "✳ one", "pid": 3100}]
+            h_b = [{"kind": "claude", "status": "done", "ts": now - 5, "message": "", "cwd": "/home/u/one", "agent_pid": 3101, "ancestors": [3101, 3100]}]
+            with (
+                mock.patch.object(ar, "T3_DB", root2 / "none.sqlite"),
+                mock.patch.object(ar, "RUNTIME_DIR", root2),
+                mock.patch.object(ar, "STATE_FILE", root2 / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", root2 / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", root2),
+                mock.patch.object(ar, "ACKED_FILE", root2 / "acked.json"),
+                mock.patch.object(ar, "get_hypr_clients", return_value=(c_b, "", "", True)),
+                mock.patch.object(ar, "load_hooks", return_value=h_b),
+                mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                mock.patch.object(ar, "signal_waybar"),
+            ):
+                with mock.patch.object(ar, "scan_proc_tree", return_value=(ch_1, inf_1)):
+                    ar.build_snapshot(emit_nudges=True)
+                ar.cmd_ack("win:0xB")
+                with mock.patch.object(ar, "scan_proc_tree", return_value=(ch_2, inf_2)):
+                    b2 = ar.build_snapshot(emit_nudges=True)
+                by_b2 = {a["id"]: a for a in b2["agents"]}
+                self.assertEqual(set(by_b2.keys()), {"win:0xB", "pane:0xB:3102"})
+                self.assertEqual(by_b2["win:0xB"]["status"], "idle")
+                self.assertEqual(b2["nudges"], [])
+
+        # 4. Shared-PID terminal: titled window A binds in 2a, untitled window B's blocked Claude MUST still surface
+        ch_u = {3200: [3201, 3202], 3201: [3211], 3202: [3212]}
+        inf_u = {
+            3200: ("kitty", "kitty", "/tmp"),
+            3201: ("zsh", "zsh", "/home/u/proj-a"),
+            3202: ("zsh", "zsh", "/home/u/proj-b"),
+            3211: ("claude", "/usr/bin/claude", "/home/u/proj-a"),
+            3212: ("claude", "/usr/bin/claude", "/home/u/proj-b"),
+        }
+        cl_u = [
+            {"class": "kitty", "address": "0x1", "workspace": {"id": 2}, "pid": 3200, "title": "✳ proj-a cleanup"},
+            {"class": "kitty", "address": "0x2", "workspace": {"id": 3}, "pid": 3200, "title": "u@host: ~"},
+        ]
+        hk_u = [
+            {"kind": "claude", "status": "waiting", "message": "Approve Bash", "cwd": "/home/u/proj-b", "pid": 3212, "agent_pid": 3212, "ancestors": [3212, 3202, 3200], "ts": now - 2},
+            {"kind": "claude", "status": "done", "message": "", "cwd": "/home/u/proj-a", "pid": 3211, "agent_pid": 3211, "ancestors": [3211, 3201, 3200], "ts": now - 600},
+        ]
+        ag_u, _ = ar.collect_terminal_agents(cl_u, ch_u, inf_u, hk_u, now, prev_map={})
+        by_u = {a["id"]: a for a in ag_u}
+        self.assertIn("hook:claude:3212", by_u)
+        self.assertEqual(by_u["hook:claude:3212"]["status"], "waiting")
+        self.assertEqual(by_u["hook:claude:3212"]["workspace"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
