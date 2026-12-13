@@ -244,10 +244,10 @@ Scope {
         }
         q.push(entry)
         while (q.length > 10) {
-            let dropIdx = 0
-            for (let i = 0; i < q.length; i++) {
-                if (!q[i].sticky) { dropIdx = i; break }
-            }
+            // Drop an ordinary entry first: blocked-agent and critical ones go only when nothing else is left
+            let dropIdx = q.findIndex(queued => !queued.sticky && queued.kind !== "critical")
+            if (dropIdx < 0) dropIdx = q.findIndex(queued => !queued.sticky)
+            if (dropIdx < 0) dropIdx = 0
             const dropped = q.splice(dropIdx, 1)[0]
             if (dropped && dropped.nid > 0) {
                 const obj = liveObjects[dropped.nid]
@@ -716,7 +716,9 @@ Scope {
         if (paused || queuedEntries.length === 0) return
         const slots = 5 - activeModel.count
         if (slots <= 0) return
-        const q = queuedEntries.slice()
+        // Critical alerts go to the end, which is revealed first
+        const q = queuedEntries.filter(queued => queued.kind !== "critical")
+            .concat(queuedEntries.filter(queued => queued.kind === "critical"))
         const take = Math.min(slots, q.length)
         // Reveal the newest queued items first while keeping older overflow queued until cards close
         const batch = q.splice(q.length - take, take)
@@ -781,10 +783,10 @@ Scope {
         paused = next
         syncPauseFile(paused)
         if (paused) {
-            // Preserve active sticky agent alerts across DND so they return when unpaused
+            // Preserve blocked-agent and critical cards across DND so they return when unpaused
             for (let i = activeModel.count - 1; i >= 0; i--) {
                 const cur = activeModel.get(i)
-                if (cur.sticky && cur.agentId && !cur.dismissing) {
+                if (((cur.sticky && cur.agentId) || cur.kind === "critical") && !cur.dismissing) {
                     queueEntry({
                         nid: cur.nid,
                         appName: cur.appName,
@@ -801,9 +803,11 @@ Scope {
                         tool: cur.tool,
                         context: cur.context,
                         detail: cur.detail,
-                        sticky: true,
+                        sticky: cur.sticky,
                         rev: 0
                     })
+                    // Take the card down without closing its notification, which would drop the queued copy too
+                    activeModel.remove(i)
                 }
             }
             while (activeModel.count > 0) {

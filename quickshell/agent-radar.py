@@ -358,6 +358,10 @@ def _shell_digest(command: str) -> str:
     return f"{len(head)}:{hashlib.sha256(head.encode()).hexdigest()[:16]}" if head else ""
 
 
+def _input_digest(tool_input: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(tool_input, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def _proc_start(pid: int) -> float:
     try:
         stat_txt = Path(f"/proc/{pid}/stat").read_text(errors="ignore")
@@ -2844,6 +2848,8 @@ def cmd_hook(event: str) -> None:
         "from_request": from_request,
         "shell_digest": _shell_digest(str(tool_input.get("command") or "")) if from_request and hook_tool == "Bash" else "",
         "transcript_path": str(payload.get("transcript_path") or ""),
+        # Their answers come back inside the input, so it cannot be compared for these two
+        "asked_input": _input_digest(tool_input) if from_request and hook_tool not in ("AskUserQuestion", "ExitPlanMode") else "",
         "cwd": cwd,
         "pid": os.getppid(),
         "agent_pid": agent_pid,
@@ -2890,6 +2896,9 @@ def cmd_hook(event: str) -> None:
                             prev_wtool = str(prev.get("waiting_tool") or "").strip().lower()
                             prev_wagent = str(prev.get("waiting_agent_id") or "").strip()
                             if hook_agent_id != prev_wagent:
+                                return
+                            # Two calls of one tool can be asking at once: only the last one asked about clears it
+                            if prev.get("asked_input") and _input_digest(tool_input) != prev["asked_input"]:
                                 return
                             if is_subagent_hook:
                                 # Subagent PostToolUse clears waiting only when it matches the exact awaited tool

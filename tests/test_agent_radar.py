@@ -2430,6 +2430,60 @@ console.log(JSON.stringify({zen:['Zen','Zen Browser','zen-browser','zenbrowser']
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout), {"zen": [True] * 4, "zenity": False, "detail": "Needs approval"})
 
+    def test_round18_first_of_two_parallel_prompts_answered_keeps_the_second_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "hooks"
+            with mock.patch.object(ar, "HOOKS_DIR", hdir), mock.patch.object(ar, "signal_waybar"):
+                def fire(ev: str, tool_input: dict) -> str:
+                    fake_in = mock.Mock()
+                    fake_in.isatty.return_value = False
+                    fake_in.read.return_value = json.dumps(
+                        {"session_id": "p", "tool_name": "Read", "tool_input": tool_input})
+                    with mock.patch.object(ar.sys, "stdin", fake_in):
+                        ar.cmd_hook(ev)
+                    return json.loads((hdir / "p.json").read_text())["status"]
+
+                first, second = {"file_path": "/etc/hosts"}, {"file_path": "/etc/passwd"}
+                fire("permissionrequest", first)
+                fire("permissionrequest", second)
+                self.assertEqual(fire("posttooluse", first), "waiting")
+                self.assertEqual(fire("posttooluse", second), "working")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the QML functions")
+    def test_round18_do_not_disturb_keeps_critical_alerts(self) -> None:
+        qml = Path(__file__).resolve().parent.parent / "quickshell" / "NotificationsOverlay.qml"
+        script = r"""
+const src=require('fs').readFileSync(process.argv[1],'utf8');
+const grab=n=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+const names=['setPaused','queueEntry','insertOrUpdateCard','drainQueue','removeById','requestDismiss'];
+function world(){
+  const rows=[];
+  const model={get count(){return rows.length},get:i=>rows[i],insert:(i,e)=>rows.splice(i,0,{...e}),remove:i=>rows.splice(i,1),
+    set:(i,e)=>Object.assign(rows[i],e),setProperty:(i,k,v)=>{rows[i][k]=v}};
+  const api=new Function('activeModel',`let queuedEntries=[],liveObjects={},paused=false;function playChime(){}function syncPauseFile(){}
+    ${names.map(grab).join('\n')}
+    return {setPaused,queueEntry,insertOrUpdateCard,requestDismiss,live:liveObjects,q:()=>queuedEntries}`)(model);
+  return {...api,rows};
+}
+let nid=0;
+const card=(kind,summary)=>({nid:++nid,agentId:'',sticky:false,kind,summary,detail:'',tone:'',rev:0});
+const has=w=>w.rows.concat(w.q()).some(r=>r.summary==='battery');
+let w=world(); w.setPaused(true);
+w.queueEntry(card('critical','battery'));
+for(let i=0;i<10;i++) w.queueEntry(card('ai','update '+i));
+w.setPaused(false);
+const arrivedPaused=has(w), shownFirst=w.rows.some(r=>r.summary==='battery');
+w=world(); const c=card('critical','battery'); w.live[c.nid]={dismiss:()=>w.requestDismiss(c.nid)};
+w.insertOrUpdateCard(c); w.setPaused(true); w.setPaused(false);
+const onScreen=has(w);
+w=world(); w.setPaused(true);
+for(let i=0;i<14;i++) w.queueEntry(card('critical','c'+i));
+console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().length,newest:w.q().some(r=>r.summary==='c13')}));
+"""
+        res = subprocess.run(["node", "-e", script, str(qml)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"arrivedPaused": True, "shownFirst": True, "onScreen": True, "capped": 10, "newest": True})
+
 
 if __name__ == "__main__":
     unittest.main()
