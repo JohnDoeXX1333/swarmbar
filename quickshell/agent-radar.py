@@ -417,7 +417,7 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             # foreground). An interrupted turn must not stay "working", or it looks like a live busy session.
             status = d.get("status")
             if status in ("waiting", "working") and not d.get("waiting_agent_id") and d.get("transcript_path"):
-                answer, at = _interrupt_answer(str(d["transcript_path"]), ts)
+                answer, at = _interrupt_answer(str(d["transcript_path"]), float(d.get("turn_ts") or ts))
                 if answer and answer != status:
                     d.update(status=answer, message="", interrupted=answer == "idle", interrupted_at=at)
             out.append(d)
@@ -1526,6 +1526,7 @@ def _collect_t3_agents(
     acked_map: dict[str, float],
     is_cold_start: bool = False,
     boot_ts: float = 0.0,
+    prev_map: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not T3_DB.exists():
         return [], True
@@ -1884,6 +1885,22 @@ def _collect_t3_agents(
             else "0 AS latest_run_stopped,"
         )
 
+        # A thread last seen held open, or released a moment ago, must stay listed however old it looks
+        prior_map = prev_map or {}
+        held_ids = [
+            aid[3:]
+            for aid, rec in prior_map.items()
+            if aid.startswith("t3:")
+            and (rec.get("held") or (now - float(rec.get("released_at") or 0)) < DONE_RECENT_WINDOW_SEC)
+        ]
+        held_sql = (
+            "UNION SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id IN ("
+            + ",".join("?" * len(held_ids))
+            + ")"
+            if held_ids
+            else ""
+        )
+
         rows = conn.execute(
             f"""
             WITH active_run_threads AS (
@@ -1957,6 +1974,7 @@ def _collect_t3_agents(
                   WHERE json_extract(pr.value, '$.watch') IS NOT NULL
                     AND COALESCE(json_extract(pr.value, '$.source'), '') != 'stack-dismissed'
                 )
+              {held_sql}
               UNION
               -- Plus the 40 most recently updated top-level threads (for recent done + idle search)
               SELECT thread_id FROM (
@@ -2020,7 +2038,8 @@ def _collect_t3_agents(
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
               {top_level_thread_sql}
             ORDER BY t.updated_at DESC
-            """
+            """,
+            held_ids,
         ).fetchall()
         conn.close()
     except Exception:
@@ -2048,6 +2067,10 @@ def _collect_t3_agents(
         waking_children = int(r["waking_children"] or 0)
         pending_outbox = int(r["pending_outbox"] or 0)
         pending_bg = int(r["pending_bg"] or 0)
+        prior = prior_map.get(aid, {})
+        released_at = now if prior.get("held") else float(prior.get("released_at") or 0)
+        released = run_status == "completed" and (now - released_at) < DONE_RECENT_WINDOW_SEC
+        held = False
         monitor_bg = int(r["monitor_bg"] or 0)
         latest_run_bg_wake = bool(r["latest_run_bg_wake"])
         if latest_run_bg_wake and monitor_bg > 0:
@@ -2103,6 +2126,8 @@ def _collect_t3_agents(
         pending_turn_items_total = pending_secret_items + pending_link_items
         if pending_reqs > 0 or pending_turn_items_total > 0 or user_action_bg > 0:
             status = "waiting"
+            # Asking after its run completed is a hold too: what follows is news, even if this was looked at
+            held = run_status == "completed"
             wait_ids: list[str] = []
             for rid in str(r["pending_req_ids"] or "").split(","):
                 if rid.strip():
@@ -2164,25 +2189,34 @@ def _collect_t3_agents(
         elif active_children > 0:
             # Parent turn ended while waiting on live delegated children, so it is still active.
             status = "working"
+            held = True
             sub_lbl = f"waiting on {active_children} subagent{'s' if active_children != 1 else ''}"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = completed_ts or updated_ts
         elif pending_bg > 0 and run_status == "completed":
             # Turn ended while reactively awaiting background commands, timers, or native tasks.
             status = "working"
+            held = True
             bg_lbl = f"waiting on {pending_bg} background task{'s' if pending_bg != 1 else ''}"
             detail = f"{proj} · {bg_lbl}" if proj else bg_lbl
             ref_ts = completed_ts or updated_ts
         elif sub_waking:
             status = "working"
+            held = True
             sub_lbl = "waking after subagent"
             detail = f"{proj} · {sub_lbl}" if proj else sub_lbl
             ref_ts = latest_sub_completed_ts or completed_ts or updated_ts
-        elif run_status == "completed" and not settled and completed_ts > min_done_ts and not r["latest_run_stopped"]:
+        elif (
+            run_status == "completed"
+            and not settled
+            and (completed_ts > min_done_ts or released)
+            and not r["latest_run_stopped"]
+        ):
             status = "done"
             detail = proj
-            ref_ts = completed_ts
-            event_ts = completed_ts
+            # The wait can outlast the run by hours, so a released hold finishes now, not when the run did
+            ref_ts = released_at if released else completed_ts
+            event_ts = ref_ts
         else:
             # Keep recent completed/idle T3 threads in idle so Swarmbar search can jump to them
             if idle_t3_count >= 30:
@@ -2207,6 +2241,8 @@ def _collect_t3_agents(
                 "updatedAt": ref_ts,
                 "eventTs": event_ts,
                 "episodeKey": episode_key,
+                "held": held,
+                "releasedAt": released_at if status == "done" and released else 0.0,
             }
         )
     return agents, True
@@ -2303,7 +2339,7 @@ def _collect_all_raw(
 
     term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now, prev_map=prev_map)
     t3_agents, t3_ok = _collect_t3_agents(
-        special_wins["t3"], now, acked_map, is_cold_start=is_cold_start, boot_ts=boot_ts
+        special_wins["t3"], now, acked_map, is_cold_start=is_cold_start, boot_ts=boot_ts, prev_map=prev_map
     )
     herdr_agents, herdr_ok = _collect_herdr_agents(special_wins["herdr"], now)
 
@@ -2637,6 +2673,8 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 "agentPid": int(a.get("agentPid") or 0),
                 "session": a.get("sessionKey", ""),
                 "unbound": bool(a.get("unbound")),
+                "held": bool(a.get("held")),
+                "released_at": float(a.get("releasedAt") or 0),
                 "status": st,
                 "status_since": status_since,
                 "event_ts": event_ts,
@@ -2796,6 +2834,9 @@ def cmd_focus(agent_id: str) -> None:
     if not dispatched:
         sys.exit(1)
 
+    # Looking at a row with nothing to report yet must not count as having seen its result
+    if (target.get("rawStatus") or target.get("status")) not in ("waiting", "done", "error"):
+        return
     now = time.time()
     with state_lock():
         state = load_state()
@@ -3014,6 +3055,9 @@ def cmd_hook(event: str) -> None:
                 prev.get("status") != "waiting" or str(prev.get("waiting_agent_id") or "") != hook_agent_id
             ):
                 return
+            # Background subagents keep reporting after the main turn is interrupted: their events must not
+            # move the point the transcript is read from
+            rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if is_subagent_hook else now_ts
             _atomic_write_json(target, rec)
             wrote = True
         finally:

@@ -2772,6 +2772,155 @@ console.log(JSON.stringify({arrivedPaused,shownFirst,onScreen,capped:w.q().lengt
                 blocked, _, _ = poll()
                 self.assertEqual(blocked, ["hook:claude:6001"])
 
+    def test_round22_background_agent_events_do_not_revive_an_interrupted_turn(self) -> None:
+        clock = [time.time()]
+        clients = [{"class": "com.mitchellh.ghostty", "address": "0xA", "workspace": {"id": 1}, "pid": 100, "title": "\u2802 fix parser"}]
+        tree = ({100: [101], 101: [102]}, {101: ("zsh", "zsh", "/w/proj"), 102: ("claude", "claude", "/w/proj")})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            transcript = root / "t.jsonl"
+            transcript.write_text("")
+            paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                     "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                     "ACKED_FILE": root / "p" / "acked.json", "T3_DB": root / "none.sqlite"}
+
+            def fire(ev: str, **payload) -> None:
+                fake_in = mock.Mock()
+                fake_in.isatty.return_value = False
+                fake_in.read.return_value = json.dumps(
+                    {"session_id": "s", "cwd": "/w/proj", "transcript_path": str(transcript), **payload})
+                with mock.patch.object(ar.sys, "stdin", fake_in):
+                    ar.cmd_hook(ev)
+                record = root / "hooks" / "s.json"
+                data = json.loads(record.read_text())
+                data.update(agent_pid=102, ancestors=[101, 100])
+                record.write_text(json.dumps(data))
+
+            def poll(after: float) -> tuple:
+                clock[0] += after
+                snap = ar.build_snapshot(emit_nudges=True)
+                return snap["agents"][0]["status"], [n["kind"] for n in snap["nudges"]]
+
+            with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                    mock.patch.object(ar.time, "time", lambda: clock[0]), \
+                    mock.patch.object(ar, "get_hypr_clients", lambda: (clients, "0xZ", "other", True)), \
+                    mock.patch.object(ar, "scan_proc_tree", lambda: tree), \
+                    mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                fire("userpromptsubmit")
+                poll(1)
+                clock[0] += 10
+                stamp = datetime.fromtimestamp(clock[0], tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                transcript.write_text(json.dumps({"type": "user", "timestamp": stamp, "message": {
+                    "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}) + "\n")
+                clients[0]["title"] = "\u2733 fix parser"
+                self.assertEqual(poll(4), ("idle", []))
+                for _ in range(2):  # the background agent keeps working
+                    clock[0] += 10
+                    fire("posttooluse", tool_name="Read", agent_id="sub-1")
+                    self.assertEqual(poll(1), ("idle", []))
+                    self.assertEqual(poll(8), ("idle", []))
+                # Its own prompt still alerts, and answering it does not revive the cancelled turn
+                clock[0] += 1
+                fire("permissionrequest", tool_name="Write", agent_id="sub-1", tool_input={"file_path": "/w/proj/a"})
+                self.assertEqual(poll(1), ("waiting", ["critical"]))
+                fire("posttooluse", tool_name="Write", agent_id="sub-1", tool_input={"file_path": "/w/proj/a"})
+                self.assertEqual(poll(1)[0], "idle")
+                self.assertEqual(poll(8), ("idle", []))
+                # The finished agent wakes the main turn, which reports its own end as usual
+                clock[0] += 5
+                fire("userpromptsubmit")
+                clients[0]["title"] = "\u2802 fix parser"
+                self.assertEqual(poll(1)[0], "working")
+                clock[0] += 5
+                fire("stop")
+                clients[0]["title"] = "\u2733 fix parser"
+                self.assertEqual(poll(1), ("done", ["ai"]))
+
+    def test_round22_long_held_t3_thread_still_reports_done_when_released(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "statev2.sqlite"
+            conn = make_t3_db(db)
+            conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+            conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY,"
+                         " thread_id TEXT NOT NULL, status TEXT, updated_at TEXT, payload_json TEXT NOT NULL)")
+            thread = "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'p1', ?, 'claudeAgent', ?, NULL, NULL, '{}', ?)"
+            conn.execute(thread, ("th-long", "Long build", iso_ago(3000), "pt"))
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'th-long', 1, 'completed', ?, ?)",
+                         (iso_ago(3100), iso_ago(3000)))
+            held = json.dumps({"pendingBackgroundTasks": [{"taskId": "bg1", "kind": "background_task"}]})
+            conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt', 'th-long', 'idle', ?, ?)",
+                         (iso_ago(3000), held))
+            for n in range(45):  # newer threads push the held one out of the recent list
+                conn.execute(thread, (f"th-{n}", f"Other {n}", iso_ago(100 + n), None))
+            conn.commit()
+            paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                     "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                     "ACKED_FILE": root / "p" / "acked.json", "T3_DB": db}
+
+            def poll() -> tuple:
+                snap = ar.build_snapshot(emit_nudges=True)
+                row = next((a for a in snap["agents"] if a["id"] == "t3:th-long"), {})
+                return row.get("status"), [(n["kind"], n["agentId"]) for n in snap["nudges"]]
+
+            with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                    mock.patch.object(ar, "get_hypr_clients", lambda: ([], "", "", True)), \
+                    mock.patch.object(ar, "scan_proc_tree", lambda: ({}, {})), \
+                    mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)):
+                self.assertEqual(poll()[0], "working")
+                self.assertEqual(poll(), ("working", []))
+                conn.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{}'")
+                conn.commit()
+                self.assertEqual(poll(), ("done", [("ai", "t3:th-long")]))
+                self.assertEqual(poll(), ("done", []))
+                ar.cmd_ack("t3:th-long")
+                self.assertEqual(poll(), ("idle", []))
+            conn.close()
+
+    def test_round22_jumping_into_a_held_t3_thread_keeps_its_later_done(self) -> None:
+        cases = [  # (what holds it, listed as, minutes since its run completed)
+            ({"taskId": "b", "kind": "background_task"}, "working", 1),
+            ({"taskId": "b", "kind": "command", "awaited": True, "needsUserAction": True}, "waiting", 1),
+            ({"taskId": "b", "kind": "command", "awaited": True, "needsUserAction": True}, "waiting", 50),
+        ]
+        for task, listed, minutes in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                db = root / "statev2.sqlite"
+                conn = make_t3_db(db)
+                conn.execute("ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT")
+                conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY,"
+                             " thread_id TEXT NOT NULL, status TEXT, updated_at TEXT, payload_json TEXT NOT NULL)")
+                ago = minutes * 60
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th', 'p1', 'Big job', 'claudeAgent', ?, NULL, NULL, '{}', 'pt')",
+                             (iso_ago(ago),))
+                conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'th', 1, 'completed', ?, ?)",
+                             (iso_ago(ago + 60), iso_ago(ago)))
+                conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt', 'th', 'idle', ?, ?)",
+                             (iso_ago(ago), json.dumps({"pendingBackgroundTasks": [task]})))
+                conn.commit()
+                paths = {"RUNTIME_DIR": root, "HOOKS_DIR": root / "hooks", "STATE_FILE": root / "state.json",
+                         "LOCK_FILE": root / "state.lock", "PERSIST_DIR": root / "p",
+                         "ACKED_FILE": root / "p" / "acked.json", "T3_DB": db}
+
+                def poll() -> tuple:
+                    snap = ar.build_snapshot(emit_nudges=True)
+                    return snap["agents"][0]["status"], [n["kind"] for n in snap["nudges"] if n["kind"] == "ai"]
+
+                with mock.patch.multiple(ar, **paths), mock.patch.object(ar, "signal_waybar"), \
+                        mock.patch.object(ar, "get_hypr_clients", lambda: ([], "0xZ", "other", True)), \
+                        mock.patch.object(ar, "scan_proc_tree", lambda: ({}, {})), \
+                        mock.patch.object(ar, "_collect_herdr_agents", lambda *a: ([], True)), \
+                        mock.patch.object(ar, "get_t3_env_id", lambda: "env"), \
+                        mock.patch.object(ar, "_find_t3_bin", lambda: "/bin/true"), \
+                        mock.patch.object(ar.subprocess, "Popen"):
+                    self.assertEqual(poll()[0], listed)
+                    ar.cmd_focus("t3:th")  # the user goes to look, or to do what it asked for
+                    conn.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{}'")
+                    conn.commit()
+                    self.assertEqual(poll(), ("done", ["ai"]), (listed, minutes))
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
