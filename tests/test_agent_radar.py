@@ -3559,6 +3559,67 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
                         t.glyph["alpha"] = "\u2802"
                 self.assertEqual(ready, ["win:0x0", "win:0x0"], topic)
 
+    def test_round31_a_visible_topic_starting_with_a_hidden_tabs_folder_does_not_take_its_row(self) -> None:
+        # Same layout as round 29, with topics that start or end with the hidden tab's folder name
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make deploy"}}
+        for topic in ("Fix login bug", "Docs cleanup", "Fix - docs"):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["webapp", "docs"], {"webapp": topic}) as t:
+                every_window = t.clients
+                t.clients = lambda: every_window()[:1]  # only the visible tab has a window title
+                t.glyph["webapp"] = t.glyph["docs"] = "\u2733"
+                t.poll()
+                t.tick(3)
+                t.hook("webapp", "userpromptsubmit")
+                t.hook("docs", "userpromptsubmit")
+                t.tick(3)
+                snap = t.poll()
+                docs = [a for a in snap["agents"] if a["id"].endswith(":104")]
+                self.assertEqual([(a["title"], a["rawStatus"]) for a in docs], [("docs", "working")], (topic, snap["agents"]))
+                self.assertEqual(snap["nudges"], [], topic)
+                t.tick(7)
+                snap = t.poll()
+                self.assertEqual([n["kind"] for n in snap["nudges"]], [], (topic, snap["nudges"]))
+                t.active = "0x0"  # the user is in the visible tab's window
+                t.hook("docs", "permissionrequest", **ask)
+                t.tick(1)
+                snap = t.poll()
+                self.assertEqual([n["kind"] for n in snap["nudges"]], ["critical"], (topic, snap["nudges"]))
+
+    def test_round31_a_plain_shell_window_titled_with_a_folder_does_not_take_a_session(self) -> None:
+        # api's session shows in window 0x0 (topic title); web's session sits in a background tab. A plain shell in
+        # api's folder has its own window titled with that folder, which says nothing about api's session.
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make deploy"}}
+        for shell_title in ("zsh", "~/u/api"):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["api", "web"]) as t:
+                t.children[100].append(105)
+                t.children[105] = []
+                t.info[105] = ("zsh", "zsh", "/home/u/api")
+                every_window = t.clients
+                t.clients = lambda: [every_window()[0], {"class": "com.mitchellh.ghostty", "address": "0xSHELL",
+                                                         "workspace": {"id": 1}, "pid": 100, "title": shell_title}]
+                t.glyph["api"] = t.glyph["web"] = "\u2733"
+                t.poll()
+                t.tick(3)
+                t.hook("api", "userpromptsubmit")
+                t.hook("web", "userpromptsubmit")
+                t.tick(3)
+                t.poll()
+                t.hook("api", "stop")
+                t.hook("web", "permissionrequest", **ask)
+                t.active = "0x0"  # the user is in api's window
+                t.tick(1)
+                snap = t.poll()
+                kinds = sorted(n["kind"] for n in snap["nudges"])
+                self.assertIn("critical", kinds, (shell_title, snap["nudges"]))
+                by_id = {a["id"]: a for a in snap["agents"]}
+                self.assertEqual(by_id["hook:claude:104"]["rawStatus"], "waiting", (shell_title, snap["agents"]))
+                self.assertNotEqual(by_id["win:0x0"]["rawStatus"], "waiting", (shell_title, snap["agents"]))
+                t.tick(5)
+                snap = t.poll()
+                self.assertFalse(
+                    {a["id"]: a for a in snap["agents"]}["hook:claude:104"]["acked"], (shell_title, snap["agents"])
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

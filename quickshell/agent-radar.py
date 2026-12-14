@@ -1026,7 +1026,7 @@ def collect_terminal_agents(
             matching_idxs = [
                 idx_a
                 for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents)
-                if acwd and acwd != home and _title_is_folder(title, Path(acwd).name)
+                if acwd and acwd != home and _title_is_folder(title, Path(acwd).name, topic_ok=False)
                 and _title_shows_agent(title, _akind, acwd)
             ]
             primary_idx = matching_idxs[0] if len(matching_idxs) == 1 else -1
@@ -1099,6 +1099,16 @@ def collect_terminal_agents(
     for h in hooks:  # newest first
         hook_state.setdefault(int(h.get("agent_pid") or 0), str(h.get("status") or ""))
 
+    def bare_shell_folders(win_pid: int) -> Counter:
+        """Folders of the terminal's tabs and splits that run no agent: a plain shell titles its window with them."""
+        out: Counter = Counter()
+        for child in children.get(win_pid, []):
+            comm, cmd, cwd = info.get(child, ("", "", ""))
+            below = get_descendants(child, children, info, stop_pids=terminal_pids)
+            if cwd and cwd != home and not _detect_proc_kind(comm, cmd) and not _all_agent_desc_pids(below):
+                out[Path(cwd).name] += 1
+        return out
+
     def bind_by_folder(spinners: bool) -> None:
         for win_pid, outer_agents in shared_outer_by_pid.items():
             by_kind: dict[str, list[tuple[int, str]]] = {}
@@ -1107,6 +1117,7 @@ def collect_terminal_agents(
             wins = shared_windows_by_pid.get(win_pid, [])
             if not wins:
                 continue
+            plain_shells = bare_shell_folders(win_pid) if not spinners else Counter()
             for akind, proc_list in by_kind.items():
                 claimed = shared_claimed.get((win_pid, akind), 0)
                 needed = len(proc_list) - claimed
@@ -1135,6 +1146,10 @@ def collect_terminal_agents(
                         and (w["addr"] in spinner_addrs) == spinners
                         and _title_is_folder(w["title"], base)
                     ]
+                    # Plain shells in this folder already explain windows titled with it, and the session's own window
+                    # (titled with its topic) is another one
+                    if len(matching) <= plain_shells[base]:
+                        continue
                     matched_win = matching[0] if len(matching) == 1 else None
                     if matched_win is not None:
                         sub_pids = {apid} | {d[0] for d in get_descendants(apid, children, info, stop_pids=terminal_pids)}
