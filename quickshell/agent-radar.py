@@ -613,11 +613,18 @@ def _is_oneshot_agent_cmd(kind: str, cmd: str) -> bool:
         return False
 
     if kind == "claude":
+        # SDK hosts (T3 Code and others) run it headless over stream-json with no -p
+        def streams_json(tok: str, nxt: str) -> bool:
+            low = tok.lower()
+            if low in ("--output-format", "--input-format"):
+                return nxt.lower() == "stream-json"
+            return low in ("--output-format=stream-json", "--input-format=stream-json")
+
         if exact_argv:
-            for tok in args:
+            for i, tok in enumerate(args):
                 if tok == "--":
                     break
-                if tok in ("-p", "--print"):
+                if tok in ("-p", "--print") or streams_json(tok, args[i + 1] if i + 1 < len(args) else ""):
                     return True
             return False
         i = 0
@@ -625,7 +632,7 @@ def _is_oneshot_agent_cmd(kind: str, cmd: str) -> bool:
             tok = args[i]
             if tok == "--":
                 break
-            if tok in ("-p", "--print"):
+            if tok in ("-p", "--print") or streams_json(tok, args[i + 1] if i + 1 < len(args) else ""):
                 return True
             if tok.startswith("-"):
                 i += 2 if tok.lower() in CLAUDE_VAL_FLAGS else 1
@@ -1462,6 +1469,8 @@ def collect_terminal_agents(
             )
             for idx, h in eligible
             if idx not in used_hooks and (h.get("status") == "done" or float(h.get("last_done_ts", 0) or 0) > 0)
+            # A finish that already has a row of its own was not the one a window showed
+            and (prev_lookup.get(f"hook:{kind}:{int(h.get('agent_pid') or h.get('pid') or idx)}") or {}).get("status") != "done"
         ]
         for since, polled in shown_since:
             # The row was listed when it was polled, so the finish it showed is the newest one before that; one
@@ -1487,7 +1496,7 @@ def collect_terminal_agents(
         )
         fresh_done = sorted(
             (
-                (float(h.get("ts", 0)), idx)
+                (float(h.get("ts", 0)), idx, float(h.get("prompt_ts", 0) or 0))
                 for idx, h in eligible
                 if prev_poll_ts
                 and idx not in used_hooks
@@ -1497,7 +1506,11 @@ def collect_terminal_agents(
             ),
             reverse=True,
         )
-        unseen_done = {idx for _ts, idx in fresh_done[went_idle:]}
+        # A turn that began after the last poll was never seen working, so no window going idle showed it. Of the
+        # others, the windows that went idle account for the newest.
+        began_after_poll = {idx for _ts, idx, prompt in fresh_done if prompt > prev_poll_ts}
+        maybe_seen = [idx for _ts, idx, _p in fresh_done if idx not in began_after_poll]
+        unseen_done = began_after_poll | set(maybe_seen[went_idle:])
         unbound_done = (
             []
             if all_spinning
@@ -1963,6 +1976,7 @@ def _collect_t3_agents(
 
         run_filter_sql = _build_run_filter("r")
         r2_filter_sql = _build_run_filter("r2")
+        r3_filter_sql = _build_run_filter("r3")
 
         link_msg_expiry_sql = (
             " AND NOT EXISTS ("
@@ -1996,7 +2010,8 @@ def _collect_t3_agents(
                     AND NOT EXISTS (
                       SELECT 1 FROM orchestration_v2_projection_runs r3
                       WHERE r3.thread_id = ti.thread_id
-                        AND r3.status NOT IN ('rolled_back', 'cancelled')
+                        AND r3.status = 'completed'
+                        AND {r3_filter_sql}
                         AND (ti.run_id IS NULL OR r3.run_id != ti.run_id)
                         AND (
                           (ti.run_id IS NOT NULL AND r3.ordinal > COALESCE((SELECT r0.ordinal FROM orchestration_v2_projection_runs r0 WHERE r0.run_id = ti.run_id), 0))
@@ -3253,6 +3268,9 @@ def cmd_hook(event: str) -> None:
             # (The 60 s idle reminder is no new turn either, or it would hide an Esc from the transcript check.)
             keep_turn = is_subagent_hook or status == "idle"
             rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if keep_turn else now_ts
+            # When the prompt of this turn was submitted: turn_ts moves on to the stop, so only this says whether
+            # a turn that is over began before or after a poll
+            rec["prompt_ts"] = now_ts if ev == "userpromptsubmit" else float(prev.get("prompt_ts") or 0)
             # When this session last finished, kept through its next turn: a window that announced that finish
             # is matched to it by time, which the record's own timestamp stops answering once a new turn starts
             last_done = float(prev.get("last_done_ts") or (prev.get("ts") if prev.get("status") == "done" else 0) or 0)

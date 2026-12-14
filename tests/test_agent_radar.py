@@ -3752,6 +3752,111 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
             # svc-b's finish was never read, and svc-a finishing again must not take it for its own
             self.assertEqual(step("svc-a", "stop", idle), ["hook:claude:104", "win:0x0"])
 
+    def test_round33_a_link_request_keeps_asking_through_a_silent_or_failed_later_run(self) -> None:
+        # T3 only stops showing a link card for a newer message from the user or a newer completed run that is
+        # not an automatic idle compaction, so neither a compaction nor a failed run may turn it into "done"
+        compaction = {"text": "/compact", "idleCompaction": "beforeCacheExpires", "createdBy": "agent",
+                      "creationSource": "server", "attachments": []}
+        for later_run, status, message in (("compaction", "completed", compaction), ("failed retry", "failed", None)):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                conn = make_t3_db(root / "statev2.sqlite")
+                conn.executescript(
+                    """
+                    ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT;
+                    CREATE TABLE orchestration_v2_projection_turn_items (
+                      turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
+                      type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT
+                    );
+                    CREATE TABLE orchestration_v2_projection_messages (
+                      message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, payload_json TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th','p1','Linking','antigravity',?,NULL,NULL,'{}')", (iso_ago(30),))
+                conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1','th',1,'completed',?,?,?)",
+                             (iso_ago(60), iso_ago(50), json.dumps({"startedAt": iso_ago(59)})))
+                conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti1','th','r1','link_request','waiting',?)", (iso_ago(50),))
+                conn.commit()
+                with (
+                    mock.patch.object(ar, "T3_DB", root / "statev2.sqlite"),
+                    mock.patch.object(ar, "RUNTIME_DIR", root),
+                    mock.patch.object(ar, "STATE_FILE", root / "state.json"),
+                    mock.patch.object(ar, "LOCK_FILE", root / "state.lock"),
+                    mock.patch.object(ar, "PERSIST_DIR", root),
+                    mock.patch.object(ar, "ACKED_FILE", root / "acked.json"),
+                    mock.patch.object(ar, "get_hypr_clients", return_value=([], "", "", True)),
+                    mock.patch.object(ar, "scan_proc_tree", return_value=({}, {})),
+                    mock.patch.object(ar, "load_hooks", return_value=[]),
+                    mock.patch.object(ar, "_collect_herdr_agents", return_value=([], True)),
+                    mock.patch.object(ar, "signal_waybar"),
+                ):
+                    for _ in range(2):
+                        snap = ar.build_snapshot(emit_nudges=True)
+                    self.assertEqual([(a["id"], a["rawStatus"]) for a in snap["agents"]], [("t3:th", "waiting")], later_run)
+                    if message:
+                        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('m2','th','user',?)", (json.dumps(message),))
+                    conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r2','th',2,?,?,?,?)",
+                                 (status, iso_ago(5), iso_ago(4), json.dumps({"userMessageId": "m2"} if message else {"startedAt": iso_ago(5)})))
+                    conn.commit()
+                    snap = ar.build_snapshot(emit_nudges=True)
+                    self.assertEqual([(a["id"], a["rawStatus"]) for a in snap["agents"]], [("t3:th", "waiting")], (later_run, snap["agents"]))
+                    self.assertEqual([n["kind"] for n in snap["nudges"]], [], (later_run, snap["nudges"]))
+                conn.close()
+
+    def test_round33_a_headless_sdk_claude_is_not_an_interactive_terminal_session(self) -> None:
+        # Hosts such as T3 Code start claude with stream-json in and out and no -p; a terminal that launched the
+        # host must not list those sessions as its own
+        sdk = "claude\x00--output-format\x00stream-json\x00--verbose\x00--input-format\x00stream-json\x00--model\x00sonnet"
+        self.assertTrue(ar._is_oneshot_agent_cmd("claude", sdk))
+        self.assertTrue(ar._is_oneshot_agent_cmd("claude", "/usr/bin/claude --output-format=stream-json --verbose"))
+        self.assertTrue(ar._is_oneshot_agent_cmd("claude", "claude --input-format stream-json"))
+        self.assertFalse(ar._is_oneshot_agent_cmd("claude", "claude\x00--model\x00sonnet\x00fix the stream-json parser"))
+        self.assertFalse(ar._is_oneshot_agent_cmd("claude", "claude --resume abc --model sonnet"))
+        now = time.time()
+        clients = [{"class": "kitty", "address": "0xterm", "workspace": {"id": 1}, "title": "t3code", "pid": 100}]
+        children = {100: [101], 101: [102], 102: [103], 103: [104]}
+        info = {
+            100: ("kitty", "kitty", "/tmp"),
+            101: ("zsh", "zsh", "/home/u/t3code"),
+            102: ("t3code", "t3code", "/home/u/t3code"),
+            103: ("t3", "t3", "/home/u/t3code"),
+            104: ("claude", sdk, "/home/u/t3code"),
+        }
+        hooks = [{"kind": "claude", "status": "done", "ts": now - 3, "message": "", "cwd": "/home/u/t3code",
+                  "pid": 104, "agent_pid": 104, "ancestors": [104, 103, 102, 101, 100]}]
+        agents, _ = ar.collect_terminal_agents(clients, children, info, hooks, now)
+        self.assertEqual([a["id"] for a in agents if a["kind"] == "claude"], [])
+
+    def test_round33_a_quick_turn_finishing_after_a_seen_sibling_is_announced_once_each(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"]) as t:
+            t.glyph.update(alpha=idle, beta=idle)
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.hook("beta", "userpromptsubmit")
+            t.glyph["beta"] = spin
+            t.tick(3.5)
+            t.poll()  # beta is seen working
+            t.tick(0.3)
+            t.hook("beta", "stop")  # beta's window goes idle, which shows its finish
+            t.glyph["beta"] = idle
+            t.tick(0.3)
+            t.hook("alpha", "userpromptsubmit")
+            t.glyph["alpha"] = spin
+            t.tick(1.5)
+            t.hook("alpha", "stop")  # alpha's whole turn fits before the next poll
+            t.glyph["alpha"] = idle
+            t.tick(0.5)
+            snap = t.poll()
+            self.assertEqual(sorted(n["agentId"] for n in snap["nudges"] if n["kind"] == "ai"), ["hook:claude:102", "win:0x1"], snap["nudges"])
+            self.assertEqual(sorted(a["id"] for a in snap["agents"] if a["rawStatus"] == "done"), ["hook:claude:102", "win:0x1"], snap["agents"])
+            t.tick(3.5)
+            snap = t.poll()
+            self.assertEqual(snap["nudges"], [])  # and neither is announced again
+            self.assertEqual(snap["counts"]["done"], 2, snap["agents"])
+
 
 if __name__ == "__main__":
     unittest.main()
