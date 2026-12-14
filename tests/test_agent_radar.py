@@ -3620,6 +3620,138 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
                     {a["id"]: a for a in snap["agents"]}["hook:claude:104"]["acked"], (shell_title, snap["agents"])
                 )
 
+    def test_round32_an_idle_session_without_a_working_hook_does_not_take_a_spinning_window(self) -> None:
+        # alpha is working in a window titled "beta deploy". beta's session never prompted (no hook at all, or only
+        # the idle reminder), so the spinning window is not its own and its idle window must stay idle.
+        topics = {"alpha": "beta deploy", "beta": "Write the docs"}
+        for beta_hook in ("none", "idle"):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"], topics) as t:
+                t.glyph.update(alpha="\u2733", beta="\u2733")
+                t.poll()
+                if beta_hook == "idle":
+                    t.hook("beta", "notification", notification_type="idle_prompt", message="Claude is waiting for your input")
+                t.tick(3.5)
+                t.hook("alpha", "userpromptsubmit")
+                t.glyph["alpha"] = "\u2802"
+                for _ in range(3):
+                    t.tick(3.5)
+                    snap = t.poll()
+                    beta_window = [a for a in snap["agents"] if a["address"] == "0x1"]
+                    self.assertEqual([a["rawStatus"] for a in beta_window], ["idle"], (beta_hook, snap["agents"]))
+                    self.assertEqual(snap["nudges"], [], (beta_hook, snap["nudges"]))
+
+    def test_round32_a_sibling_that_went_straight_on_does_not_take_the_finish_a_window_showed(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make x"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"]) as t:
+            ready: list[str] = []
+
+            def poll() -> dict:
+                snap = t.poll()
+                ready.extend(n["agentId"] for n in snap["nudges"] if n["kind"] == "ai")
+                return snap
+
+            t.glyph.update(alpha=idle, beta=idle)
+            poll()
+            t.tick(3.5)
+            poll()
+            for folder in ("alpha", "beta"):
+                t.hook(folder, "userpromptsubmit")
+                t.glyph[folder] = spin
+            t.tick(3.5)
+            poll()
+            t.tick(1.0)
+            t.hook("alpha", "stop")  # alpha finishes, and its window goes idle
+            t.glyph["alpha"] = idle
+            t.tick(0.6)
+            t.hook("beta", "stop")  # beta finishes just after and goes straight on
+            t.tick(0.6)
+            t.hook("beta", "userpromptsubmit")
+            t.tick(1.3)
+            poll()
+            self.assertEqual(ready, ["win:0x0"])
+            t.tick(1.0)
+            t.hook("beta", "permissionrequest", **ask)
+            t.glyph["beta"] = idle
+            t.tick(2.5)
+            snap = poll()
+            self.assertEqual(ready, ["win:0x0"], snap["agents"])  # one finish, announced once
+            self.assertEqual(snap["counts"]["done"], 1, snap["agents"])
+
+    def test_round32_a_turn_shorter_than_one_poll_is_still_announced_in_a_shared_terminal(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"]) as t:
+            t.glyph.update(alpha=idle, beta=idle)
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.tick(0.5)
+            t.hook("alpha", "userpromptsubmit")
+            t.glyph["alpha"] = spin
+            t.tick(2.2)
+            t.hook("alpha", "stop")  # the whole turn fits between two polls
+            t.glyph["alpha"] = idle
+            ready: list[str] = []
+            for gap in (0.8, 3.5, 3.5, 3.5):
+                t.tick(gap)
+                snap = t.poll()
+                ready.extend(n["agentId"] for n in snap["nudges"] if n["kind"] == "ai")
+            self.assertEqual(len(ready), 1, ready)
+            self.assertEqual(snap["counts"]["done"], 1, snap["agents"])
+
+    def test_round32_a_quick_retry_after_a_failed_turn_is_announced_when_it_finishes(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha"]) as t:
+            t.glyph["alpha"] = idle
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.hook("alpha", "userpromptsubmit")
+            t.glyph["alpha"] = spin
+            t.tick(3.5)
+            t.poll()
+            t.tick(1.0)
+            t.hook("alpha", "stopfailure", error="API Error: 529")
+            t.glyph["alpha"] = idle
+            t.tick(2.5)
+            snap = t.poll()
+            self.assertEqual([n["kind"] for n in snap["nudges"]], ["error"])
+            t.tick(0.5)
+            t.hook("alpha", "userpromptsubmit")  # retried, and the retry ends before the next poll
+            t.glyph["alpha"] = spin
+            t.tick(2.0)
+            t.hook("alpha", "stop")
+            t.glyph["alpha"] = idle
+            t.tick(1.0)
+            snap = t.poll()
+            self.assertEqual([a["rawStatus"] for a in snap["agents"]], ["done"])
+            self.assertEqual([n["kind"] for n in snap["nudges"]], ["ai"], snap["nudges"])
+
+    def test_round32_a_second_finish_does_not_erase_a_siblings_unread_finish(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["svc-a", "svc-b"]) as t:
+            t.glyph.update({"svc-a": idle, "svc-b": idle})
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+
+            def step(folder: str, ev: str, glyph: str, **payload) -> list[str]:  # one hook event, then one poll
+                t.hook(folder, ev, **payload)
+                t.glyph[folder] = glyph
+                t.tick(3.5)
+                return sorted(a["id"] for a in t.poll()["agents"] if a["rawStatus"] == "done")
+
+            step("svc-a", "userpromptsubmit", spin)
+            step("svc-b", "userpromptsubmit", spin)
+            step("svc-a", "permissionrequest", idle, **ask)
+            self.assertEqual(step("svc-b", "stop", idle), ["hook:claude:104"])
+            step("svc-a", "posttooluse", spin, **ask)
+            self.assertEqual(step("svc-a", "stop", idle), ["hook:claude:104", "win:0x0"])
+            step("svc-a", "userpromptsubmit", spin)
+            # svc-b's finish was never read, and svc-a finishing again must not take it for its own
+            self.assertEqual(step("svc-a", "stop", idle), ["hook:claude:104", "win:0x0"])
+
 
 if __name__ == "__main__":
     unittest.main()

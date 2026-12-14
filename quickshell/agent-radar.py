@@ -37,6 +37,7 @@ T3_RUNTIME_FILE = T3_HOME / "userdata/server-runtime.json"
 
 RENUDGE_INTERVAL_SEC = 300       # 5 minutes
 MAX_RENUDGES = 3                 # for blocked/waiting agents (done caps at 1)
+SHOWN_FINISH_LOOKBACK_SEC = 10.0  # a window row listed a finish from a hook this much before the poll that showed it
 SIBLING_FINISH_SLACK_SEC = 8.0  # a finish this much before a sibling's prompt, Esc or failure shares its poll
 DONE_RECENT_WINDOW_SEC = 45 * 60 # 45 minutes; stale completions older than this stay idle
 COLD_START_DONE_WINDOW_SEC = 15 * 60  # on cold start, do not resurrect >15m-old completed threads
@@ -884,6 +885,7 @@ def collect_terminal_agents(
     hooks: list[dict[str, Any]],
     now: float,
     prev_map: dict[str, Any] | None = None,
+    prev_poll_ts: float = 0.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     # A `claude -p` in another tab or split must not report as the interactive session beside it
     hooks = [
@@ -1144,7 +1146,7 @@ def collect_terminal_agents(
                         w for w in wins
                         if w["addr"] not in claimed_addrs
                         and (w["addr"] in spinner_addrs) == spinners
-                        and _title_is_folder(w["title"], base)
+                        and _title_is_folder(w["title"], base, topic_ok=not spinners or hook_state.get(apid) == "working")
                     ]
                     # Plain shells in this folder already explain windows titled with it, and the session's own window
                     # (titled with its topic) is another one
@@ -1345,8 +1347,8 @@ def collect_terminal_agents(
                 if not _title_is_folder(row["title"], base, topic_ok=has_spinner(row["title"]) or not _is_busy_hook(h, now)):
                     continue
                 # Two live sessions in one folder cannot be told apart by it, and a spinner never belongs to a
-                # session that has finished or failed
-                if folder_sessions[base] > 1 or (h.get("status") in ("done", "error") and has_spinner(row["title"])):
+                # session that has finished, failed or sits idle
+                if folder_sessions[base] > 1 or (h.get("status") in ("done", "error", "idle") and has_spinner(row["title"])):
                     continue
                 hits.append(idx)
             named.append(hits)
@@ -1439,30 +1441,63 @@ def collect_terminal_agents(
         shown_since = []
         for rid in (r.get("row_id") or f"win:{r['addr']}" for r in unmatched_rows):
             rec = prev_lookup.get(rid) or {}
+            # (when the finish was shown, whether that is the poll that listed it: only then it is also how long
+            # after the finish it was, while an ack can come any time later)
             if rec.get("status") == "done":
-                shown_since.append(float(rec.get("status_since", 0) or 0))
+                shown_since.append((float(rec.get("status_since", 0) or 0), True))
             elif rec.get("acked_status") == "done" and float(rec.get("acked_at", 0) or 0) > 0:
-                shown_since.append(float(rec["acked_at"]))
+                shown_since.append((float(rec["acked_at"]), False))
             elif 0 < float(rec.get("done_shown_at", 0) or 0) and now - float(rec["done_shown_at"]) < DONE_RECENT_WINDOW_SEC:
                 # Clicked away or cleared, which turns the row idle: its finish was still shown
-                shown_since.append(float(rec["done_shown_at"]))
+                shown_since.append((float(rec["done_shown_at"]), True))
         shown_since.sort()
         shown_idx: set[int] = set()
         # A session that finished and went on to a new turn still counts at the time of that finish: the window
         # showed it, and no other session's finish may be taken for it
         done_hooks = [
-            (idx, float(h.get("ts", 0)) if h.get("status") == "done" else float(h.get("last_done_ts", 0) or 0))
+            (
+                idx,
+                float(h.get("ts", 0)) if h.get("status") == "done" else float(h.get("last_done_ts", 0) or 0),
+                0.0 if h.get("status") == "done" else float(h.get("resumed_ts", 0) or 0),
+            )
             for idx, h in eligible
             if idx not in used_hooks and (h.get("status") == "done" or float(h.get("last_done_ts", 0) or 0) > 0)
         ]
-        for since in shown_since:
+        for since, polled in shown_since:
             # The row was listed when it was polled, so the finish it showed is the newest one before that; one
-            # up to 1 s after it only counts when nothing older is left (a title can change before its hook)
-            before = [(ts, idx) for idx, ts in done_hooks if idx not in shown_idx and ts <= since]
-            after = [(ts, idx) for idx, ts in done_hooks if idx not in shown_idx and since < ts <= since + 1.0]
+            # up to 1 s after it only counts when nothing older is left (a title can change before its hook).
+            # A session that was already on its next turn then was busy, so its window did not show a finish.
+            # A hook record keeps only its session's latest finish, so one far older than the poll is a later
+            # finish of a session whose earlier one is gone, and a sibling's unread finish is not it.
+            before = [
+                (ts, idx) for idx, ts, resumed in done_hooks
+                if idx not in shown_idx and ts <= since and (not resumed or resumed >= since)
+                and (not polled or since - ts <= SHOWN_FINISH_LOOKBACK_SEC)
+            ]
+            after = [(ts, idx) for idx, ts, _r in done_hooks if idx not in shown_idx and since < ts <= since + 1.0]
             pick = max(before) if before else (min(after) if after else None)
             if pick:
                 shown_idx.add(pick[1])
+        # A turn that began and ended between two polls leaves every window idle, so no poll saw one go idle. Each
+        # window that went idle this poll accounts for one finish since the last poll, and any more are new rows.
+        went_idle = sum(
+            1
+            for r in unmatched_rows
+            if not has_spinner(r["title"]) and (prev_lookup.get(r.get("row_id") or f"win:{r['addr']}") or {}).get("status") == "working"
+        )
+        fresh_done = sorted(
+            (
+                (float(h.get("ts", 0)), idx)
+                for idx, h in eligible
+                if prev_poll_ts
+                and idx not in used_hooks
+                and idx not in shown_idx
+                and h.get("status") == "done"
+                and float(h.get("ts", 0)) > prev_poll_ts
+            ),
+            reverse=True,
+        )
+        unseen_done = {idx for _ts, idx in fresh_done[went_idle:]}
         unbound_done = (
             []
             if all_spinning
@@ -1473,7 +1508,8 @@ def collect_terminal_agents(
                 and h.get("status") == "done"
                 and (now - float(h.get("ts", 0))) < DONE_RECENT_WINDOW_SEC
                 and (
-                    (
+                    idx in unseen_done
+                    or (
                         idx not in shown_idx
                         and bool(unbound_wait)
                         and float(h.get("ts", 0)) >= min_wait_ts - SIBLING_FINISH_SLACK_SEC
@@ -2471,13 +2507,16 @@ def _collect_all_raw(
     is_cold_start: bool,
     prev_map: dict[str, Any] | None = None,
     boot_ts: float = 0.0,
+    prev_poll_ts: float = 0.0,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, bool], str, str]:
     clients, active_addr, active_title, hypr_ok = get_hypr_clients()
     children, info = scan_proc_tree()
     live_pids = set(info.keys())
     hooks = load_hooks(now, live_pids=live_pids)
 
-    term_agents, special_wins = collect_terminal_agents(clients, children, info, hooks, now, prev_map=prev_map)
+    term_agents, special_wins = collect_terminal_agents(
+        clients, children, info, hooks, now, prev_map=prev_map, prev_poll_ts=prev_poll_ts
+    )
     t3_agents, t3_ok = _collect_t3_agents(
         special_wins["t3"], now, acked_map, is_cold_start=is_cold_start, boot_ts=boot_ts, prev_map=prev_map
     )
@@ -2513,10 +2552,11 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
     pre_state = load_state() if not is_cold_start else {}
     pre_prev_map: dict[str, Any] = pre_state.get("agents", {}) if isinstance(pre_state, dict) else {}
     pre_boot_ts = float(pre_state.get("boot_ts", 0) or 0) if isinstance(pre_state, dict) else 0.0
+    pre_poll_ts = float(pre_state.get("last_commit_at", 0) or 0) if isinstance(pre_state, dict) else 0.0
 
     # Collect external sources outside the state lock so I/O never blocks ack/focus
     try:
-        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start, pre_prev_map, pre_boot_ts)
+        collected = _collect_all_raw(collected_at, pre_acked, is_cold_start, pre_prev_map, pre_boot_ts, pre_poll_ts)
     except TypeError:
         collected = _collect_all_raw(collected_at, pre_acked, is_cold_start)  # type: ignore[call-arg]
     if len(collected) == 4:
@@ -2777,7 +2817,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     last_nudged = now
                 elif (
                     st == "done"
-                    and (prev_st in ("working", "waiting") or fresh_idle_done or same_status_new_episode or fresh_unseen)
+                    and (prev_st in ("working", "waiting", "error") or fresh_idle_done or same_status_new_episode or fresh_unseen)
                     and not is_acked
                     and not viewing
                     and not already_told
@@ -3229,6 +3269,12 @@ def cmd_hook(event: str) -> None:
                         if over["status"] == "done":
                             last_done = float(over["ts"])
             rec["last_done_ts"] = last_done
+            # When the session went on after a finish: a window that showed that finish was shown it before this
+            resumed_ts = float(prev.get("resumed_ts") or 0)
+            if prev.get("status") == "done" and rec["status"] != "done":
+                resumed_ts = now_ts
+            if resumed_ts:
+                rec["resumed_ts"] = resumed_ts
             _atomic_write_json(target, rec)
             wrote = True
         finally:
