@@ -796,7 +796,7 @@ Scope {
                         iconSource: cur.iconSource,
                         timeoutMs: cur.timeoutMs,
                         dismissing: false,
-                        hasActions: false,
+                        hasActions: cur.hasActions,
                         agentId: cur.agentId,
                         timestamp: cur.timestamp,
                         tone: cur.tone,

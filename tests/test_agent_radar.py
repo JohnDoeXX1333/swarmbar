@@ -3857,6 +3857,74 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
             self.assertEqual(snap["nudges"], [])  # and neither is announced again
             self.assertEqual(snap["counts"]["done"], 2, snap["agents"])
 
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the overlay functions")
+    def test_round34_a_critical_card_keeps_its_action_buttons_through_do_not_disturb(self) -> None:
+        qml = Path(__file__).resolve().parent.parent / "quickshell" / "NotificationsOverlay.qml"
+        script = r"""
+const src=require('fs').readFileSync(process.argv[1],'utf8');
+const grab=n=>{const i=src.indexOf('    function '+n+'(');return src.slice(i,src.indexOf('\n    }\n',i)+6)};
+const names=['setPaused','queueEntry','insertOrUpdateCard','drainQueue','removeById','requestDismiss'];
+function world(){
+  const rows=[];
+  const model={get count(){return rows.length},get:i=>rows[i],insert:(i,e)=>rows.splice(i,0,{...e}),remove:i=>rows.splice(i,1),
+    set:(i,e)=>Object.assign(rows[i],e),setProperty:(i,k,v)=>{rows[i][k]=v}};
+  const api=new Function('activeModel',`let queuedEntries=[],liveObjects={},paused=false;function playChime(){}function syncPauseFile(){}
+    ${names.map(grab).join('\n')}
+    return {setPaused,queueEntry,insertOrUpdateCard,requestDismiss,live:liveObjects,q:()=>queuedEntries}`)(model);
+  return {...api,rows};
+}
+const out={};
+for (const hasActions of [true,false]) {
+  const w=world();
+  const c={nid:7,agentId:'',sticky:false,kind:'critical',summary:'pair',detail:'',tone:'',rev:0,hasActions};
+  w.live[c.nid]={dismiss:()=>w.requestDismiss(c.nid)};
+  w.insertOrUpdateCard(c);
+  const before=w.rows.map(r=>r.hasActions);
+  w.setPaused(true);
+  const queued=w.q().map(r=>r.hasActions);
+  w.setPaused(false);
+  out[String(hasActions)]={before,queued,after:w.rows.map(r=>r.hasActions)};
+}
+console.log(JSON.stringify(out));
+"""
+        res = subprocess.run(["node", "-e", script, str(qml)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {
+            "true": {"before": [True], "queued": [True], "after": [True]},
+            "false": {"before": [False], "queued": [False], "after": [False]},
+        })
+
+    def test_round34_provider_hosts_started_by_t3_are_not_interactive_terminal_sessions(self) -> None:
+        n = "\x00"
+        for kind, argv in (
+            ("codex", ["codex", "app-server", "-c", "x=0"]),
+            ("codex", ["codex", "--model", "gpt-5", "mcp-server"]),
+            ("opencode", ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "0"]),
+            ("opencode", ["opencode", "--log-level", "INFO", "serve"]),
+        ):
+            self.assertTrue(ar._is_oneshot_agent_cmd(kind, n.join(argv)), argv)
+        # Sessions a person types into stay interactive, even when the prompt talks about these commands
+        for kind, argv in (
+            ("codex", ["codex", "--model", "gpt-5"]),
+            ("codex", ["codex", "fix the app-server crash"]),
+            ("opencode", ["opencode", "--model", "x"]),
+            ("opencode", ["opencode", "fix the serve command"]),
+            ("opencode", ["opencode", "--hostname", "127.0.0.1", "--port", "0"]),
+        ):
+            self.assertFalse(ar._is_oneshot_agent_cmd(kind, n.join(argv)), argv)
+        now = time.time()
+        clients = [{"class": "com.mitchellh.ghostty", "address": "0xW1", "workspace": {"id": 1}, "title": "zsh", "pid": 100}]
+        children = {100: [101], 101: [102], 102: [103]}
+        for host in (["codex", "app-server", "-c", "x=0"], ["opencode", "serve", "--port", "0"]):
+            info = {
+                100: ("ghostty", "ghostty", "/home/u"),
+                101: ("zsh", "zsh", "/home/u/proj"),
+                102: ("t3code", "/opt/t3code-bin/t3code", "/home/u/proj"),
+                103: (host[0], n.join(host), "/home/u/proj"),
+            }
+            agents, _ = ar.collect_terminal_agents(clients, children, info, [], now)
+            self.assertEqual([a["id"] for a in agents if a["kind"] in ("codex", "opencode")], [], host)
+
 
 if __name__ == "__main__":
     unittest.main()

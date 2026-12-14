@@ -588,6 +588,7 @@ CLAUDE_VAL_FLAGS = {
     "--add-dir", "--resume", "-r", "--mcp-config", "--settings", "--effort",
     "--max-turns", "--max-budget-usd", "--session-id", "--fallback-model", "--agent",
 }
+OPENCODE_VAL_FLAGS = {"-m", "--model", "--log-level", "-s", "--session", "--agent", "--prompt", "--port", "--hostname"}
 CODEX_VAL_FLAGS = {
     "-m", "--model", "-c", "--config", "-p", "--profile", "-C", "--cd",
     "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
@@ -649,7 +650,20 @@ def _is_oneshot_agent_cmd(kind: str, cmd: str) -> bool:
             if tok.startswith("-"):
                 i += 2 if tok in CODEX_VAL_FLAGS else 1
                 continue
-            return tok == "exec"
+            # exec is one-shot, and the servers are what hosts such as T3 Code start: no one types into them
+            return tok in ("exec", "app-server", "mcp-server")
+        return False
+
+    if kind == "opencode":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok.startswith("-"):
+                i += 2 if tok in OPENCODE_VAL_FLAGS else 1
+                continue
+            return tok == "serve"
         return False
 
     return False
