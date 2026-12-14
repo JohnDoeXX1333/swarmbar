@@ -1425,7 +1425,13 @@ def collect_terminal_agents(
                 shown_since.append(float(rec["acked_at"]))
         shown_since.sort()
         shown_idx: set[int] = set()
-        done_hooks = [(idx, float(h.get("ts", 0))) for idx, h in eligible if h.get("status") == "done" and idx not in used_hooks]
+        # A session that finished and went on to a new turn still counts at the time of that finish: the window
+        # showed it, and no other session's finish may be taken for it
+        done_hooks = [
+            (idx, float(h.get("ts", 0)) if h.get("status") == "done" else float(h.get("last_done_ts", 0) or 0))
+            for idx, h in eligible
+            if idx not in used_hooks and (h.get("status") == "done" or float(h.get("last_done_ts", 0) or 0) > 0)
+        ]
         for since in shown_since:
             # The row was listed when it was polled, so the finish it showed is the newest one before that; one
             # up to 1 s after it only counts when nothing older is left (a title can change before its hook)
@@ -3183,6 +3189,11 @@ def cmd_hook(event: str) -> None:
             # (The 60 s idle reminder is no new turn either, or it would hide an Esc from the transcript check.)
             keep_turn = is_subagent_hook or status == "idle"
             rec["turn_ts"] = float(prev.get("turn_ts") or prev.get("ts") or now_ts) if keep_turn else now_ts
+            # When this session last finished, kept through its next turn: a window that announced that finish
+            # is matched to it by time, which the record's own timestamp stops answering once a new turn starts
+            last_done = float(prev.get("last_done_ts") or (prev.get("ts") if prev.get("status") == "done" else 0) or 0)
+            if status == "done":
+                last_done = now_ts
             if is_subagent_hook:
                 over = prev.get("main_over")
                 if not over and prev.get("status") in ("done", "error"):
@@ -3191,6 +3202,9 @@ def cmd_hook(event: str) -> None:
                     rec["main_over"] = over
                     if ev in ("posttooluse", "posttoolbatch") and status == "working":
                         rec.update(status=over["status"], message=over.get("message", ""), ts=float(over["ts"]))
+                        if over["status"] == "done":
+                            last_done = float(over["ts"])
+            rec["last_done_ts"] = last_done
             _atomic_write_json(target, rec)
             wrote = True
         finally:

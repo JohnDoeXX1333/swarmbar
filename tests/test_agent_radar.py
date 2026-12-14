@@ -3425,6 +3425,44 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
             self.assertNotIn("hook:claude:102", ids)  # alpha's finish keeps the one row its window gave it
             self.assertTrue(vesper & set(ids), ids)
 
+    def test_round28_a_new_turn_in_one_window_does_not_erase_another_sessions_finish(self) -> None:
+        folders = ["alpha", "beta", "gamma"]
+        topics = {"alpha": "Topic one", "beta": "Topic two", "gamma": "Topic three"}
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make deploy"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), folders, topics) as t:
+            def done_ids() -> list[str]:
+                return sorted(a["id"] for a in snap["agents"] if a["rawStatus"] == "done")
+
+            for f in folders:
+                t.hook(f, "userpromptsubmit")
+            t.tick(3.5)
+            t.poll()
+            t.hook("alpha", "permissionrequest", **ask)  # alpha asks, and its window goes idle
+            t.glyph["alpha"] = "\u2733"
+            t.tick(3.5)
+            t.poll()
+            t.hook("beta", "stop")
+            t.glyph["beta"] = "\u2733"
+            t.tick(3.5)
+            snap = t.poll()
+            self.assertEqual(sum(a["rawStatus"] == "done" for a in snap["agents"]), 1, snap["agents"])
+            t.hook("alpha", "posttooluse", **ask)  # approved, working again
+            t.glyph["alpha"] = "\u2802"
+            t.tick(3.5)
+            t.poll()
+            t.hook("gamma", "stop")
+            t.glyph["gamma"] = "\u2733"
+            t.tick(3.5)
+            snap = t.poll()
+            self.assertEqual(len(done_ids()), 2, snap["agents"])
+            t.hook("gamma", "userpromptsubmit")  # gamma's window starts a new turn
+            t.glyph["gamma"] = "\u2802"
+            for _ in range(3):
+                t.tick(3.5)
+                snap = t.poll()
+                self.assertEqual(len(done_ids()), 1, snap["agents"])  # beta's finish is still there, once
+            self.assertEqual(snap["counts"]["done"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
