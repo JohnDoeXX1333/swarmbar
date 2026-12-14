@@ -3522,6 +3522,43 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
                 self.assertEqual(len(ready), 1, (how, ready))  # announced once, from alpha's window
                 self.assertEqual(sum(a["rawStatus"] == "done" for a in snap["agents"]), 0, (how, snap["agents"]))
 
+    def test_round30_a_topic_starting_with_a_siblings_folder_does_not_swap_their_hooks(self) -> None:
+        # alpha's window is titled with a topic that begins with beta's folder name. A session in a shared
+        # terminal owns a window by its title only when the title is its folder, so beta's steady stream of
+        # events must not make alpha's finished window look busy.
+        for topic in ("Fix login bug", "beta deploy", "beta: deploy", "beta - deploy", "deploy - beta"):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"], {"alpha": topic, "beta": "Refactor parser"}) as t:
+                ready: list[str] = []
+
+                def beta_reads() -> None:
+                    t.hook("beta", "posttooluse", tool_name="Read", tool_input={"file_path": "/x"})
+
+                def poll() -> None:
+                    ready.extend(n["agentId"] for n in t.poll()["nudges"] if n["kind"] == "ai")
+
+                t.glyph.update(alpha="\u2733", beta="\u2733")
+                t.poll()
+                t.hook("alpha", "userpromptsubmit")
+                t.hook("beta", "userpromptsubmit")
+                t.glyph.update(alpha="\u2802", beta="\u2802")
+                for turn in range(2):
+                    for _ in range(3):
+                        t.tick(3.0)
+                        beta_reads()
+                        poll()
+                    t.tick(1.0)
+                    t.hook("alpha", "stop")  # alpha finishes a turn
+                    t.glyph["alpha"] = "\u2733"
+                    for _ in range(2 if turn == 0 else 1):
+                        t.tick(3.0)
+                        beta_reads()
+                        poll()
+                    if turn == 0:
+                        t.tick(1.0)
+                        t.hook("alpha", "userpromptsubmit")
+                        t.glyph["alpha"] = "\u2802"
+                self.assertEqual(ready, ["win:0x0", "win:0x0"], topic)
+
 
 if __name__ == "__main__":
     unittest.main()

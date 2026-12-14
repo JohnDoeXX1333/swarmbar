@@ -662,21 +662,22 @@ def _title_matches_cwd_base(title: str, base: str) -> bool:
     return bool(re.search(rf"(?:^|[/~]){re.escape(b)}(?:$|[/\s])", norm_t))
 
 
-def _title_is_folder(title: str, base: str) -> bool:
+def _title_is_folder(title: str, base: str, topic_ok: bool = True) -> bool:
     """The title IS the folder (a shell's cwd, "~/work/swarmbar", "pi - swarmbar"), not a topic that mentions it.
 
     A topic such as "Update docs for v2" names the folder `docs` as a plain word and says nothing about
-    which session owns the window, so it must not bind a hook to it."""
+    which session owns the window, so it must not bind a hook to it. A topic that starts or ends with the
+    folder ("docs cleanup", "docs - cleanup") may still be that session's own: topic_ok=False leaves those out."""
     if not base:
         return False
     t = re.sub(r"^[^\w/~]+", "", (title or "").strip().lower())
     b = re.escape(base.strip().lower())
     if not t or not b:
         return False
-    return bool(
-        re.fullmatch(rf"{b}", t)
-        or re.search(rf"(?:^|[/~]){b}(?:$|[/\s])", t)
-        or re.match(rf"{b}\s*[-:|·]", t)
+    if re.fullmatch(rf"{b}", t) or re.search(rf"[/~]{b}(?:$|[/\s])", t):
+        return True
+    return topic_ok and bool(
+        re.match(rf"{b}(?:\s|\s*[-:|·])", t)
         or re.search(rf"[-:|·]\s*{b}$", t)
     )
 
@@ -1322,7 +1323,11 @@ def collect_terminal_agents(
             for idx, h in eligible:
                 h_cwd = h.get("cwd") or ""
                 base = Path(h_cwd).name if h_cwd and h_cwd != home else ""
-                if idx in used_hooks or not base or not _title_is_folder(row["title"], base):
+                if idx in used_hooks or not base:
+                    continue
+                # A session that is surely busy has a spinning window, so an idle one that only starts or ends
+                # with its folder's name is a topic of another session
+                if not _title_is_folder(row["title"], base, topic_ok=has_spinner(row["title"]) or not _is_busy_hook(h, now)):
                     continue
                 # Two live sessions in one folder cannot be told apart by it, and a spinner never belongs to a
                 # session that has finished or failed
