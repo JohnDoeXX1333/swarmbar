@@ -3485,6 +3485,43 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
                 self.assertEqual([(a["title"], a["rawStatus"]) for a in docs], [("docs", expect)], snap["agents"])
                 self.assertEqual([n["kind"] for n in snap["nudges"]], [nudge], snap["nudges"])
 
+    def test_round29_an_acknowledged_finish_is_not_announced_again_beside_a_blocked_sibling(self) -> None:
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make deploy"}}
+        for how in ("ack", "ack_all"):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha", "beta"]) as t:
+                ready = []
+
+                def poll() -> dict:
+                    snap = t.poll()
+                    ready.extend(n["agentId"] for n in snap["nudges"] if n["kind"] == "ai")
+                    return snap
+
+                poll()
+                t.hook("alpha", "userpromptsubmit")
+                t.hook("beta", "userpromptsubmit")
+                t.tick(3.5)
+                poll()
+                t.tick(5.5)
+                t.hook("alpha", "stop")  # alpha finishes, and its window shows it
+                t.glyph["alpha"] = "\u2733"
+                t.tick(2)
+                snap = poll()
+                self.assertEqual(len(ready), 1, snap["agents"])
+                t.tick(3)
+                t.hook("beta", "permissionrequest", **ask)  # within the slack after alpha's finish
+                t.glyph["beta"] = "\u2733"
+                poll()
+                t.tick(5)
+                if how == "ack":
+                    ar.cmd_ack(ready[0])
+                else:
+                    ar.cmd_ack_all()
+                for _ in range(3):
+                    t.tick(2)
+                    snap = poll()
+                self.assertEqual(len(ready), 1, (how, ready))  # announced once, from alpha's window
+                self.assertEqual(sum(a["rawStatus"] == "done" for a in snap["agents"]), 0, (how, snap["agents"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1423,6 +1423,9 @@ def collect_terminal_agents(
                 shown_since.append(float(rec.get("status_since", 0) or 0))
             elif rec.get("acked_status") == "done" and float(rec.get("acked_at", 0) or 0) > 0:
                 shown_since.append(float(rec["acked_at"]))
+            elif 0 < float(rec.get("done_shown_at", 0) or 0) and now - float(rec["done_shown_at"]) < DONE_RECENT_WINDOW_SEC:
+                # Clicked away or cleared, which turns the row idle: its finish was still shown
+                shown_since.append(float(rec["done_shown_at"]))
         shown_since.sort()
         shown_idx: set[int] = set()
         # A session that finished and went on to a new turn still counts at the time of that finish: the window
@@ -2810,6 +2813,7 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                 "acked_at": acked_at,
                 "live_alert": live_alert,
                 "done_event_ts": event_ts if st == "done" else float(prev.get("done_event_ts", 0) or 0),
+                "done_shown_at": status_since if st == "done" else float(prev.get("done_shown_at", 0) or 0),
             }
 
         raw_agents.sort(
