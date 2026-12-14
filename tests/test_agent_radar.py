@@ -3463,6 +3463,28 @@ console.log(JSON.stringify({afterJump,afterFailed,afterAck:retired.slice()}));
                 self.assertEqual(len(done_ids()), 1, snap["agents"])  # beta's finish is still there, once
             self.assertEqual(snap["counts"]["done"], 1)
 
+    def test_round29_a_topic_naming_a_hidden_tabs_folder_does_not_take_its_title(self) -> None:
+        # One terminal window with two tabs: only the visible tab's title shows. Its topic names the hidden
+        # tab's folder as a plain word, which must not make the title the hidden tab's.
+        for hidden_event, expect, nudge in (("stop", "done", "ai"), ("stopfailure", "error", "error")):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["webapp", "docs"], {"webapp": "Update docs for v2"}) as t:
+                every_window = t.clients
+                t.clients = lambda: every_window()[:1]  # only the visible tab has a window title
+                t.glyph["webapp"] = t.glyph["docs"] = "\u2733"
+                t.poll()
+                t.tick(3)
+                t.hook("webapp", "userpromptsubmit")
+                t.glyph["webapp"] = "\u2802"
+                t.hook("docs", "userpromptsubmit")
+                t.tick(3)
+                t.poll()
+                t.hook("docs", hidden_event)
+                t.tick(3)
+                snap = t.poll()
+                docs = [a for a in snap["agents"] if a["id"].endswith(":104")]  # the hidden tab's process
+                self.assertEqual([(a["title"], a["rawStatus"]) for a in docs], [("docs", expect)], snap["agents"])
+                self.assertEqual([n["kind"] for n in snap["nudges"]], [nudge], snap["nudges"])
+
 
 if __name__ == "__main__":
     unittest.main()

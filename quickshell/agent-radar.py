@@ -1025,7 +1025,7 @@ def collect_terminal_agents(
             matching_idxs = [
                 idx_a
                 for idx_a, (_apid, _akind, acwd) in enumerate(outer_agents)
-                if acwd and acwd != home and _title_matches_cwd_base(title, Path(acwd).name)
+                if acwd and acwd != home and _title_is_folder(title, Path(acwd).name)
                 and _title_shows_agent(title, _akind, acwd)
             ]
             primary_idx = matching_idxs[0] if len(matching_idxs) == 1 else -1
