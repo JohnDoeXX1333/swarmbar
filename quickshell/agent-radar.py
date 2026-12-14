@@ -321,11 +321,12 @@ def get_descendants(
 REJECTION_PREFIXES = ("[Request interrupted by user", "The user doesn't want to proceed")
 
 
-def _interrupt_answer(transcript: str, since: float) -> tuple[str, float]:
+def _interrupt_answer(transcript: str, since: float, not_before: float = 0.0) -> tuple[str, float]:
     """Esc and "No" fire no hook, so read an interrupted turn or a rejected prompt from the transcript.
 
     Returns "idle" (turn interrupted), "working" (rejected with instructions, or Claude went on) or "",
-    and when the rejection was recorded.
+    and when the rejection was recorded. Lines up to a second before `since` still count (an event can land just
+    after the Esc), but none from before `not_before`, the latest prompt: that Esc ended an earlier turn.
     """
     try:
         with open(transcript, "rb") as fh:
@@ -337,7 +338,7 @@ def _interrupt_answer(transcript: str, since: float) -> tuple[str, float]:
     for line in lines:
         try:
             d = json.loads(line)
-            if d.get("type") not in ("user", "assistant") or parse_iso(d.get("timestamp")) < since - 1:
+            if d.get("type") not in ("user", "assistant") or parse_iso(d.get("timestamp")) < max(since - 1, not_before):
                 continue
             content = (d.get("message") or {}).get("content")
             parts = content if isinstance(content, list) else [{"text": content}]
@@ -398,6 +399,12 @@ def _approved_shell_running(
     return False
 
 
+def _blocked_session_alive(h: dict[str, Any], now: float) -> bool:
+    """A prompt stays open for as long as its session lives, however long it has been left (load_hooks drops the
+    records of processes that are gone); one without a process to check expires like any other record."""
+    return (now - float(h.get("ts", 0))) < HOOK_STALE_SEC or int(h.get("agent_pid") or 0) > 1
+
+
 def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, Any]]:
     if not HOOKS_DIR.exists():
         return []
@@ -406,11 +413,14 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
             ts = float(d.get("ts", 0))
-            if now - ts > HOOK_STALE_SEC:
+            agent_pid = int(d.get("agent_pid") or 0)
+            blocked_and_alive = (
+                d.get("status") == "waiting" and agent_pid > 1 and live_pids is not None and agent_pid in live_pids
+            )
+            if now - ts > HOOK_STALE_SEC and not blocked_and_alive:
                 p.unlink(missing_ok=True)
                 continue
             # Prune hooks belonging to dead agent processes immediately
-            agent_pid = int(d.get("agent_pid") or 0)
             if agent_pid > 1 and live_pids is not None and agent_pid not in live_pids:
                 p.unlink(missing_ok=True)
                 continue
@@ -419,7 +429,9 @@ def load_hooks(now: float, live_pids: set[int] | None = None) -> list[dict[str, 
             # foreground). An interrupted turn must not stay "working", or it looks like a live busy session.
             status = d.get("status")
             if status in ("waiting", "working") and not d.get("waiting_agent_id") and d.get("transcript_path"):
-                answer, at = _interrupt_answer(str(d["transcript_path"]), float(d.get("turn_ts") or ts))
+                answer, at = _interrupt_answer(
+                    str(d["transcript_path"]), float(d.get("turn_ts") or ts), float(d.get("prompt_ts") or 0)
+                )
                 if answer and answer != status:
                     d.update(status=answer, message="", interrupted=answer == "idle", interrupted_at=at)
             out.append(d)
@@ -1446,7 +1458,7 @@ def collect_terminal_agents(
                 for idx, h in eligible
                 if idx not in used_hooks
                 and h.get("status") == "waiting"
-                and (now - float(h.get("ts", 0))) < HOOK_STALE_SEC
+                and _blocked_session_alive(h, now)
             ]
         )
         min_wait_ts = min((float(h.get("ts", 0)) for _idx, h in unbound_wait), default=0.0)
@@ -1649,7 +1661,7 @@ def collect_terminal_agents(
             h_msg = hook.get("message", "")
             age = now - h_ts
             # Live waiting hooks are already PID-validated by load_hooks; do not expire them at 30m
-            if h_status == "waiting" and age < HOOK_STALE_SEC:
+            if h_status == "waiting" and _blocked_session_alive(hook, now):
                 if spinning:
                     status = "working"
                     updated_at = now
@@ -2760,6 +2772,11 @@ def build_snapshot(emit_nudges: bool = True) -> dict[str, Any]:
                     if aid in acked_map and acked_map[aid] < status_since:
                         del acked_map[aid]
                         acked_dirty = True
+
+            # A persisted ack of the request that is still open: the saved ack only says when it was given, and
+            # which status it was for went with the lost state
+            if not prev_st and st == "waiting" and acked_at > 0 and acked_at >= status_since:
+                acked_status = st
 
             # Auto-acknowledge when user is actively viewing that terminal or T3 thread
             t3_viewing = a["source"] == "t3" and aid == unique_t3_viewing_id

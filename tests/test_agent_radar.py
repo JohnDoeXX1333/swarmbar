@@ -3925,6 +3925,126 @@ console.log(JSON.stringify(out));
             agents, _ = ar.collect_terminal_agents(clients, children, info, [], now)
             self.assertEqual([a["id"] for a in agents if a["kind"] in ("codex", "opencode")], [], host)
 
+    def test_round35_a_session_blocked_on_a_prompt_stays_blocked_past_six_hours(self) -> None:
+        ask = {"tool_name": "Bash", "tool_input": {"command": "make deploy"}}
+        with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["alpha"]) as t:
+            t.glyph["alpha"] = "\u2733"
+            t.poll()
+            t.tick(3.5)
+            t.poll()
+            t.hook("alpha", "userpromptsubmit")
+            t.glyph["alpha"] = "\u2802"
+            t.tick(3.5)
+            t.poll()
+            t.hook("alpha", "permissionrequest", **ask)
+            t.glyph["alpha"] = "\u2733"
+            waited = 0
+            for hours in (1, 5, 7, 20):  # left overnight, with a poll after each stretch
+                t.tick(hours * 3600 - waited)
+                waited = hours * 3600
+                snap = t.poll()
+                self.assertEqual([a["rawStatus"] for a in snap["agents"]], ["waiting"], (hours, snap["agents"]))
+            # The record of a session whose process is gone, or one that is no longer blocked, still expires
+            hook_file = Path(td) / "hooks" / "alpha.json"
+            data = json.loads(hook_file.read_text())
+            now = t.clock[0]
+            for status, agent_pid, kept in (("waiting", 102, True), ("waiting", 0, False), ("working", 102, False)):
+                hook_file.write_text(json.dumps({**data, "status": status, "agent_pid": agent_pid, "ts": now - 7 * 3600}))
+                loaded = ar.load_hooks(now, live_pids={102})
+                self.assertEqual(bool(loaded), kept, (status, agent_pid))
+                self.assertEqual(hook_file.exists(), kept, (status, agent_pid))
+                if not kept:
+                    hook_file.write_text(json.dumps(data))
+
+    def test_round35_an_acknowledged_waiting_thread_stays_acknowledged_after_a_state_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt, ps = Path(td) / "rt", Path(td) / "ps"
+            clock = [time.time()]
+            asked_at = clock[0] - 600
+
+            def waiting_row() -> list[dict]:
+                return [{"id": "t3:x", "source": "t3", "kind": "t3", "title": "Needs a link", "project": "demo",
+                         "status": "waiting", "detail": "Needs link confirmation", "workspace": 2, "address": "0x1",
+                         "threadId": "x", "updatedAt": asked_at, "episodeKey": "wait:req:r1"}]
+
+            with (
+                mock.patch.object(ar, "RUNTIME_DIR", rt),
+                mock.patch.object(ar, "STATE_FILE", rt / "state.json"),
+                mock.patch.object(ar, "LOCK_FILE", rt / "state.lock"),
+                mock.patch.object(ar, "PERSIST_DIR", ps),
+                mock.patch.object(ar, "ACKED_FILE", ps / "acked.json"),
+                mock.patch.object(ar, "_collect_all_raw", side_effect=lambda *a, **k: (waiting_row(), "", "")),
+                mock.patch.object(ar, "signal_waybar"),
+                mock.patch.object(ar.time, "time", lambda: clock[0]),
+            ):
+                for _ in range(2):
+                    snap = ar.build_snapshot(emit_nudges=True)
+                    clock[0] += 3.5
+                ar.cmd_ack("t3:x")
+                clock[0] += 360
+                snap = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual([(a["rawStatus"], a["acked"]) for a in snap["agents"]], [("waiting", True)])
+                self.assertEqual(snap["nudges"], [])
+
+                (rt / "state.json").unlink()  # reboot or tmpfs wipe, with acked.json kept
+                kinds: list[str] = []
+                for _ in range(3):
+                    clock[0] += 3.5
+                    snap = ar.build_snapshot(emit_nudges=True)
+                    kinds += [n["kind"] for n in snap["nudges"]]
+                    self.assertEqual([(a["rawStatus"], a["acked"]) for a in snap["agents"]], [("waiting", True)])
+                clock[0] += 360
+                snap = ar.build_snapshot(emit_nudges=True)
+                kinds += [n["kind"] for n in snap["nudges"]]
+                self.assertEqual(kinds, [])  # no alert and no recall for what was already acknowledged
+
+                # A new request after the ack is a new episode and must still alert
+                def newer_row() -> list[dict]:
+                    row = waiting_row()
+                    row[0].update(updatedAt=clock[0] - 5, episodeKey="wait:req:r1,r2")
+                    return row
+
+                with mock.patch.object(ar, "_collect_all_raw", side_effect=lambda *a, **k: (newer_row(), "", "")):
+                    clock[0] += 3.5
+                    snap = ar.build_snapshot(emit_nudges=True)
+                self.assertEqual([(a["rawStatus"], a["acked"]) for a in snap["agents"]], [("waiting", False)])
+                self.assertEqual([n["kind"] for n in snap["nudges"]], ["critical"], snap["nudges"])
+
+    def test_round35_a_prompt_sent_right_after_esc_is_not_taken_for_the_interrupted_turn(self) -> None:
+        idle, spin = "\u2733", "\u2802"
+        for gap, after_esc in ((0.06, "idle"), (0.4, "idle"), (0.9, "idle"), (1.6, "idle")):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["api"]) as t:
+                t.glyph["api"] = idle
+                t.poll()
+                t.tick(3.5)
+                t.hook("api", "userpromptsubmit")
+                t.glyph["api"] = spin
+                t.tick(3.5)
+                t.poll()
+                t.interrupt("api")  # Esc, and the queued prompt follows within a moment
+                t.glyph["api"] = idle
+                t.tick(gap)
+                t.hook("api", "userpromptsubmit")  # the new turn's title has not started to spin yet
+                t.tick(1.0)
+                hooks = ar.load_hooks(t.clock[0])
+                self.assertEqual([(h["status"], bool(h.get("interrupted"))) for h in hooks], [("working", False)], gap)
+                snap = t.poll()
+                self.assertEqual([a["rawStatus"] for a in snap["agents"]], ["working"], (gap, snap["agents"]))
+        # An Esc after the prompt is still read as an interruption, also within a second of the prompt
+        for gap in (0.3, 2.0):
+            with tempfile.TemporaryDirectory() as td, FakeTerminal(Path(td), ["api"]) as t:
+                t.glyph["api"] = idle
+                t.poll()
+                t.tick(3.5)
+                t.hook("api", "userpromptsubmit")
+                t.glyph["api"] = spin
+                t.tick(gap)
+                t.interrupt("api")
+                t.glyph["api"] = idle
+                t.tick(0.5)
+                hooks = ar.load_hooks(t.clock[0])
+                self.assertEqual([(h["status"], bool(h.get("interrupted"))) for h in hooks], [("idle", True)], gap)
+
 
 if __name__ == "__main__":
     unittest.main()
